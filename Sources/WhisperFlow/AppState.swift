@@ -333,7 +333,9 @@ final class AppState: ObservableObject {
         refreshInputDevices()
         // A copy left in Downloads or run off a disk image loses its macOS
         // permissions on every rebuild and cannot be updated in place. Offer
-        // to install it properly, once per place it is being run from.
+        // to install it properly, once per place it is being run from. This
+        // is the path the process sees, which may be a temporary mount macOS
+        // made (4 Dec 2026); the updater works out where it really lives.
         if Bundle.main.bundleIdentifier != nil {
             let bundlePath = Bundle.main.bundleURL.path
             Task { await SelfUpdater.offerMoveToApplications(bundlePath: bundlePath) }
@@ -409,6 +411,8 @@ final class AppState: ObservableObject {
         guard let update = updateAvailable, !isInstallingUpdate else { return }
         isInstallingUpdate = true
         pill.show(.updateDownloading(percent: nil))
+        // installUpdate resolves a translocated path to the real install
+        // before choosing the target, and returns that target to relaunch.
         let bundlePath = Bundle.main.bundleURL.path
         Task { [weak self] in
             do {
