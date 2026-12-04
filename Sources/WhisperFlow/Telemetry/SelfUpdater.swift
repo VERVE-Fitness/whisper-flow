@@ -56,13 +56,19 @@ enum SelfUpdater {
 
     static let relaunchedAfterUpdateArgument = "--relaunched-after-update"
     static let relaunchedAfterMoveArgument = "--relaunched-after-move"
+    /// The installed copy restarting itself after taking the download flag
+    /// off (4 Dec 2026, see Translocation). It is also the loop guard: a copy
+    /// started with it never tries the same fix again in that launch chain.
+    static let relaunchedAfterUnquarantineArgument = "--relaunched-after-unquarantine"
 
     static func didSelfUpdate(arguments: [String]) -> Bool {
         arguments.contains(relaunchedAfterUpdateArgument)
     }
 
     static func isReplacementLaunch(arguments: [String]) -> Bool {
-        arguments.contains(relaunchedAfterUpdateArgument) || arguments.contains(relaunchedAfterMoveArgument)
+        arguments.contains(relaunchedAfterUpdateArgument)
+            || arguments.contains(relaunchedAfterMoveArgument)
+            || arguments.contains(relaunchedAfterUnquarantineArgument)
     }
 
     // MARK: - Pure decisions
@@ -205,10 +211,61 @@ enum SelfUpdater {
         return !declinedPaths.contains(normalise(bundlePath))
     }
 
-    private static func normalise(_ path: String) -> String {
+    static func normalise(_ path: String) -> String {
         var p = (path as NSString).standardizingPath
         while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
         return p
+    }
+
+    /// What a launch should do about where it is running from.
+    ///
+    /// 4 Dec 2026: an installed copy carrying the download flag is run by
+    /// macOS from a random read-only mount (see Translocation), so judging
+    /// the running path said "running from d" on every launch, "Not now" was
+    /// remembered against a path that never came back, and "Move" trashed
+    /// the real install. Every judgement is now made on where the app really
+    /// lives.
+    enum LaunchPlacement: Equatable {
+        /// Installed and not translocated: nothing to do.
+        case fine
+        /// Installed, but macOS is running a temporary copy of it: take the
+        /// download flag off the installed copy and restart from it, with no
+        /// alert.
+        case clearQuarantineAndRelaunch(installed: String)
+        /// Not installed: ask once, remembered against the original path.
+        case offerMove(from: String, folder: String)
+        /// Not installed and already declined, or translocated with no way to
+        /// tell where from.
+        case leaveAlone
+    }
+
+    /// Pure. `runningPath` is the bundle path this process sees;
+    /// `originalPath` is what the system says it really is when that path is
+    /// translocated.
+    static func launchPlacement(runningPath: String,
+                                originalPath: String?,
+                                home: String,
+                                declinedPaths: [String],
+                                arguments: [String]) -> LaunchPlacement {
+        let translocated = Translocation.isTranslocated(path: runningPath)
+        // Never offer to move a temporary copy, and never name its "d"
+        // folder: with no original to go on, do nothing.
+        if translocated && originalPath == nil { return .leaveAlone }
+        let real = normalise(translocated ? (originalPath ?? runningPath) : runningPath)
+        let location = classify(bundlePath: real, home: home)
+        if location.isInstalled {
+            // One try per launch chain: the copy this fix restarted never
+            // restarts again, even if the flag somehow came back.
+            if translocated && !arguments.contains(relaunchedAfterUnquarantineArgument) {
+                return .clearQuarantineAndRelaunch(installed: real)
+            }
+            return .fine
+        }
+        guard case .elsewhere(let folder) = location,
+              shouldOfferMove(location: location, bundlePath: real, declinedPaths: declinedPaths) else {
+            return .leaveAlone
+        }
+        return .offerMove(from: real, folder: folder)
     }
 
     // MARK: - The one pill a launch shows
@@ -276,57 +333,202 @@ enum SelfUpdater {
             throw failure
         }
 
-        let location = classify(bundlePath: runningBundlePath, home: home)
-        let target = URL(fileURLWithPath: installTarget(for: location, runningBundlePath: runningBundlePath))
+        // Judge where the app really lives, not the temporary mount macOS may
+        // be running it from (4 Dec 2026): a translocated copy of
+        // /Applications/WhisperFlow.app is updated in place, not treated as
+        // a copy "in d".
+        let realPath = Translocation.resolvedBundlePath(runningBundlePath)
+        if realPath != runningBundlePath {
+            log("running from a temporary copy of \(realPath); updating that")
+        }
+        let location = classify(bundlePath: realPath, home: home)
+        let target = URL(fileURLWithPath: installTarget(for: location, runningBundlePath: realPath))
         if !location.isInstalled {
-            log("running from \(folderName(of: runningBundlePath)); installing to \(target.path) instead of replacing in place")
+            log("running from \(folderName(of: realPath)); installing to \(target.path) instead of replacing in place")
         }
         try put(newBundle, at: target)
+        // Harmless when the flag is not there; when it is, it would have
+        // macOS run the new copy from a temporary mount again.
+        Translocation.stripQuarantine(at: target.path)
         log("installed \(tag) at \(target.path)")
         return target
     }
 
-    /// Move the new bundle over the old one. The old one goes to the Trash
-    /// rather than being deleted, so a bad build is one drag away from being
-    /// undone.
+    /// Move the new bundle over the old one, for an update: the unpacked
+    /// download lives in a temporary folder, so it is moved, not copied, and
+    /// nothing is left behind to tidy up.
     static func put(_ newBundle: URL, at target: URL) throws {
+        try install(from: newBundle, to: target, source: .move)
+    }
+
+    /// What happens to the source once the new copy is in place.
+    enum SourceHandling {
+        /// Moved into place (copied when it cannot be moved, such as off a
+        /// mounted disk image). Used for an unpacked update.
+        case move
+        /// Copied into place, then the source goes to the Trash. Used by
+        /// "Move to Applications": the running copy may be behind a
+        /// translocation mount, which is never renamed out from under macOS,
+        /// and leaving the source in Downloads is how two copies ended up
+        /// running at once on 5 Sep 2026.
+        case copyThenDiscard
+    }
+
+    /// Where a bundle goes when it is thrown away: the Trash, so a bad build
+    /// is one drag away from being undone. Returns where it went.
+    static func moveToTrash(_ url: URL) throws -> URL? {
+        var trashed: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+        return trashed as URL?
+    }
+
+    /// The temporary sibling a new copy is staged in before it replaces the
+    /// target, for example `/Applications/.WhisperFlow.app.incoming-<uuid>`.
+    static func incomingURL(for target: URL, id: UUID = UUID()) -> URL {
+        target.deletingLastPathComponent()
+            .appendingPathComponent(".\(target.lastPathComponent).incoming-\(id.uuidString)", isDirectory: true)
+    }
+
+    /// Put `source` at `target` without ever being left with neither.
+    ///
+    /// 4 Dec 2026: the old order trashed the working install first and then
+    /// tried to put the new copy in its place; when the new copy turned out
+    /// to be a translocated mount, Niall was left with a broken app in
+    /// /Applications and the real one in the Trash. Now the new copy is
+    /// staged next to the target first, cleared of the download flag, and
+    /// only then does the old copy go. Any failure before the swap removes
+    /// the staged copy and leaves the existing install exactly as it was; a
+    /// failure in the swap itself puts the old copy back.
+    ///
+    /// `discard` is how the old target (and, for `.copyThenDiscard`, the
+    /// source) is thrown away; tests pass one that does not touch the Trash.
+    static func install(from source: URL,
+                        to target: URL,
+                        source handling: SourceHandling,
+                        discard: (URL) throws -> URL? = SelfUpdater.moveToTrash) throws {
         let fm = FileManager.default
+        let incoming = incomingURL(for: target)
+        var copied = false
         do {
-            if fm.fileExists(atPath: target.path) {
-                var trashed: NSURL?
-                try fm.trashItem(at: target, resultingItemURL: &trashed)
-                log("moved the old copy to the Trash")
+            guard fm.fileExists(atPath: source.path) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: source.path])
             }
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do {
-                try fm.moveItem(at: newBundle, to: target)
-            } catch {
-                // A read-only source (a mounted disk image) cannot be moved.
-                try fm.copyItem(at: newBundle, to: target)
+            switch handling {
+            case .move:
+                do {
+                    try fm.moveItem(at: source, to: incoming)
+                } catch {
+                    // A read-only source (a mounted disk image) cannot be moved.
+                    try fm.copyItem(at: source, to: incoming)
+                    copied = true
+                }
+            case .copyThenDiscard:
+                try fm.copyItem(at: source, to: incoming)
+                copied = true
+            }
+            // A copy made by code keeps the download flag; take it off before
+            // the copy is anywhere macOS will launch it from.
+            Translocation.stripQuarantine(at: incoming.path)
+        } catch {
+            try? fm.removeItem(at: incoming)
+            log("could not stage the new copy next to \(target.path): \(error.localizedDescription)")
+            throw Failure.replace(error.localizedDescription)
+        }
+
+        var oldCopy: URL?
+        let hadOld = fm.fileExists(atPath: target.path)
+        do {
+            if hadOld {
+                oldCopy = try discard(target)
+                log("moved the old copy to the Trash")
             }
         } catch {
+            try? fm.removeItem(at: incoming)
+            log("could not move the old copy out of the way; leaving it in place: \(error.localizedDescription)")
+            throw Failure.replace(error.localizedDescription)
+        }
+        do {
+            try fm.moveItem(at: incoming, to: target)
+        } catch {
+            try? fm.removeItem(at: incoming)
+            if let oldCopy, !fm.fileExists(atPath: target.path) {
+                if (try? fm.moveItem(at: oldCopy, to: target)) != nil {
+                    log("put the old copy back at \(target.path)")
+                } else {
+                    log("could not put the old copy back; it is at \(oldCopy.path)")
+                }
+            }
             log("could not put the new copy in place: \(error.localizedDescription)")
             throw Failure.replace(error.localizedDescription)
+        }
+
+        if copied && handling == .copyThenDiscard {
+            do {
+                _ = try discard(source)
+                log("moved the copy at \(source.path) to the Trash")
+            } catch {
+                // A disk image is read-only; a copy left there is not run.
+                log("left the copy at \(source.path) where it is: \(error.localizedDescription)")
+            }
         }
     }
 
     /// Start the copy at `target` as a separate instance and quit this one
     /// once it is up. The argument is how the new process knows it is the
     /// replacement (see SingleInstance).
+    ///
+    /// 4 Dec 2026: a failed launch here put macOS's own "can't be opened.
+    /// -47" box in front of Niall. The launch no longer prompts, and when it
+    /// fails the job is handed to a small shell helper that waits for this
+    /// copy to quit and then opens the new one, which is how LetsMove does it
+    /// and does not depend on the outgoing process at all.
     @MainActor
     static func relaunch(at target: URL, argument: String) async throws {
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
         config.arguments = [argument]
         config.activates = true
+        config.promptsUserIfNeeded = false
         do {
             let app = try await NSWorkspace.shared.openApplication(at: target, configuration: config)
             log("relaunched \(target.path) as pid \(app.processIdentifier); quitting this copy")
         } catch {
-            log("could not relaunch \(target.path): \(error.localizedDescription)")
-            throw Failure.relaunch
+            let helper = relaunchHelper(pid: ProcessInfo.processInfo.processIdentifier,
+                                        target: target.path,
+                                        argument: argument)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: helper.launchPath)
+            process.arguments = helper.arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch let helperError {
+                log("could not relaunch \(target.path): \(error.localizedDescription); "
+                    + "the helper would not start either: \(helperError.localizedDescription)")
+                throw Failure.relaunch
+            }
+            log("direct relaunch failed (\(error.localizedDescription)); "
+                + "handing over to a helper that opens it once this copy has quit")
         }
         NSApp.terminate(nil)
+    }
+
+    /// Pure. The command that waits for `pid` to exit (15 s at most) and then
+    /// opens `target` as a new instance with `argument`. The target and the
+    /// argument travel as `$1` and `$2`, never inside the script text, so a
+    /// path with spaces or quotes cannot break it or run anything. `opener`
+    /// is only replaced in tests.
+    static func relaunchHelper(pid: Int32,
+                               target: String,
+                               argument: String,
+                               opener: String = "/usr/bin/open") -> (launchPath: String, arguments: [String]) {
+        let script = """
+        i=0; while kill -0 \(pid) 2>/dev/null; do i=$((i+1)); if [ "$i" -ge 75 ]; then exit 1; fi; sleep 0.2; done; \
+        exec \(opener) -n "$1" --args "$2"
+        """
+        return ("/bin/sh", ["-c", script, "sh", target, argument])
     }
 
     // MARK: - Move to Applications
@@ -345,46 +547,94 @@ enum SelfUpdater {
             && Bundle.main.infoDictionary?["WFGitCommit"] as? String != nil
     }
 
+    /// `bundlePath` is the path this process is running from, which may be a
+    /// translocation mount (4 Dec 2026); every decision is made on where the
+    /// app really lives (see `launchPlacement`). The trailing parameters are
+    /// only replaced in tests: `packaged` stands in for `isPackagedBuild`,
+    /// `original` for the system lookup, and `ask` for the alert, returning
+    /// true for Move.
     @MainActor
     static func offerMoveToApplications(bundlePath: String,
                                         home: String = NSHomeDirectory(),
-                                        defaults: UserDefaults = .standard) async {
-        guard isPackagedBuild else {
+                                        defaults: UserDefaults = .standard,
+                                        arguments: [String] = CommandLine.arguments,
+                                        packaged: Bool = SelfUpdater.isPackagedBuild,
+                                        original: (String) -> String? = Translocation.originalPath(forBundlePath:),
+                                        ask: @MainActor (String) -> Bool = SelfUpdater.askToMove(folder:)) async {
+        guard packaged else {
             log("not a packaged build (no WFBuildDate); never offering to move or install")
             return
         }
-        let location = classify(bundlePath: bundlePath, home: home)
+        let translocated = Translocation.isTranslocated(path: bundlePath)
+        let originalPath = translocated ? original(bundlePath) : nil
         let declined = defaults.stringArray(forKey: declinedMoveDefaultsKey) ?? []
-        guard shouldOfferMove(location: location, bundlePath: bundlePath, declinedPaths: declined) else { return }
-        guard case .elsewhere(let folder) = location else { return }
+        let placement = launchPlacement(runningPath: bundlePath,
+                                        originalPath: originalPath,
+                                        home: home,
+                                        declinedPaths: declined,
+                                        arguments: arguments)
+        switch placement {
+        case .fine:
+            if translocated {
+                log("still running from a temporary copy after clearing the download flag; carrying on")
+            }
+            return
 
-        log("running from \(folder); offering to move to Applications")
+        case .leaveAlone:
+            if translocated && originalPath == nil {
+                log("running from a temporary copy macOS made (\(bundlePath)) and the original could not be found; not offering a move")
+            }
+            return
+
+        case .clearQuarantineAndRelaunch(let installed):
+            guard Translocation.stripQuarantine(at: installed) else {
+                log("could not clear the download flag on \(installed); carrying on from the temporary copy")
+                return
+            }
+            log("installed copy was being run from a temporary location; cleared the download flag and restarting from \(installed)")
+            do {
+                try await relaunch(at: URL(fileURLWithPath: installed), argument: relaunchedAfterUnquarantineArgument)
+            } catch {
+                log("restart after clearing the download flag failed: \(error.localizedDescription); carrying on")
+            }
+
+        case .offerMove(let from, let folder):
+            log("running from \(folder); offering to move to Applications")
+            guard ask(folder) else {
+                log("not now; this copy will not be asked about again")
+                defaults.set(declined + [from], forKey: declinedMoveDefaultsKey)
+                return
+            }
+            // The original, a real and writable place, never the read-only
+            // mount macOS may be running it from.
+            let source = URL(fileURLWithPath: from)
+            let target = URL(fileURLWithPath: "/Applications/WhisperFlow.app")
+            do {
+                try install(from: source, to: target, source: .copyThenDiscard)
+                Translocation.stripQuarantine(at: target.path)
+                log("moved to \(target.path)")
+                try await relaunch(at: target, argument: relaunchedAfterMoveArgument)
+            } catch {
+                log("move failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The alert itself. True for Move.
+    @MainActor
+    static func askToMove(folder: String) -> Bool {
         let alert = NSAlert()
         alert.messageText = moveAlertTitle
         alert.informativeText = moveAlertBody(folder: folder)
         alert.addButton(withTitle: moveButtonTitle)
         alert.addButton(withTitle: notNowButtonTitle)
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else {
-            log("not now; this copy will not be asked about again")
-            defaults.set(declined + [(bundlePath as NSString).standardizingPath], forKey: declinedMoveDefaultsKey)
-            return
-        }
-
-        let source = URL(fileURLWithPath: bundlePath)
-        let target = URL(fileURLWithPath: "/Applications/WhisperFlow.app")
-        do {
-            try put(source, at: target)
-            log("moved to \(target.path)")
-            try await relaunch(at: target, argument: relaunchedAfterMoveArgument)
-        } catch {
-            log("move failed: \(error.localizedDescription)")
-        }
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     // MARK: - Thin shells over the file system and processes
 
-    private static func run(_ launchPath: String, _ arguments: [String]) -> (Int32, String) {
+    static func run(_ launchPath: String, _ arguments: [String]) -> (Int32, String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments

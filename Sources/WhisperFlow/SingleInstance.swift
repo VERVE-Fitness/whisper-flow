@@ -87,13 +87,21 @@ enum SingleInstance {
     static func enforceAtLaunch(arguments: [String] = CommandLine.arguments) {
         guard let identifier = Bundle.main.bundleIdentifier else { return }
         let isReplacement = SelfUpdater.isReplacementLaunch(arguments: arguments)
-        let mine = Copy(path: Bundle.main.bundleURL.path,
+        // Compared by where each copy really lives (4 Dec 2026): macOS may
+        // run an installed copy from a temporary translocation mount, and
+        // that is still the same app as the one in /Applications, not a
+        // different copy from somewhere else.
+        let runningPath = Bundle.main.bundleURL.path
+        let mine = Copy(path: Translocation.resolvedBundlePath(runningPath),
                         buildDate: Bundle.main.infoDictionary?["WFBuildDate"] as? String,
                         version: Bundle.main.infoDictionary?["CFBundleVersion"] as? String)
 
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }
         guard !others.isEmpty else { return }
+        if mine.path != runningPath {
+            log("this copy runs from a temporary copy macOS made of \(mine.path)")
+        }
 
         for running in others {
             let other = describe(running)
@@ -138,7 +146,7 @@ enum SingleInstance {
             return Copy(path: running.executableURL?.path ?? "unknown")
         }
         let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
-        return Copy(path: url.path,
+        return Copy(path: Translocation.resolvedBundlePath(url.path),
                     buildDate: info?["WFBuildDate"] as? String,
                     version: info?["CFBundleVersion"] as? String)
     }
