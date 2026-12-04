@@ -226,6 +226,12 @@ final class AppState: ObservableObject {
         Bundle.main.infoDictionary?["WFGitCommit"] as? String
     }
 
+    /// The running version ("2026.12.4", unpadded). The update check uses it
+    /// so an older release is never offered to a newer build.
+    static var currentVersion: String? {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    }
+
     static var versionLabel: String {
         let info = Bundle.main.infoDictionary ?? [:]
         let version = info["CFBundleShortVersionString"] as? String ?? "dev"
@@ -438,7 +444,7 @@ final class AppState: ObservableObject {
     private func startUpdateChecks() {
         Task { [weak self] in
             while !Task.isCancelled {
-                let result = await UpdateCheck.check(currentCommit: Self.currentCommit)
+                let result = await UpdateCheck.check(currentCommit: Self.currentCommit, currentVersion: Self.currentVersion)
                 await MainActor.run { self?.updateAvailable = result }
                 try? await Task.sleep(nanoseconds: UInt64(UpdateCheck.interval) * 1_000_000_000)
             }
@@ -449,7 +455,7 @@ final class AppState: ObservableObject {
     /// for the moment somebody wants to know right now.
     func checkForUpdateNow() {
         Task { [weak self] in
-            let result = await UpdateCheck.check(currentCommit: Self.currentCommit)
+            let result = await UpdateCheck.check(currentCommit: Self.currentCommit, currentVersion: Self.currentVersion)
             await MainActor.run { self?.updateAvailable = result }
         }
     }
