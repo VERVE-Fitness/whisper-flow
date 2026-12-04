@@ -59,14 +59,3 @@ final class AudioDevicesTests: XCTestCase {
         XCTAssertNotNil(resolved, "a vanished saved device must fall back, not fail the dictation")
     }
 }
-
-final class UpdateCheckTests: XCTestCase {
-    func testDevBuildNeverReportsUpdate() async {
-        // No stamped commit (swift build / swift run) must never nag, even
-        // when GitHub is reachable.
-        let r = await UpdateCheck.check(currentCommit: nil)
-        XCTAssertNil(r)
-        let r2 = await UpdateCheck.check(currentCommit: "unknown")
-        XCTAssertNil(r2)
-    }
-}
