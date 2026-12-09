@@ -42,11 +42,14 @@ enum PillState: Equatable {
     case updateFailed(String)
     /// First launch of the copy a one-click update just installed.
     case updated(version: String)
+    /// Auto-learn just picked up a correction the person made by hand. Only
+    /// shown when the pill is otherwise free (see AppState).
+    case learned(term: String)
 
     var isTerminal: Bool {
         switch self {
         case .inserted, .copiedOnly, .discarded, .failed, .flowConnected, .accessibilityAfterUpdate,
-             .updateFailed, .updated: return true
+             .updateFailed, .updated, .learned: return true
         default: return false
         }
     }
@@ -64,6 +67,7 @@ enum PillState: Equatable {
         // they sit long enough to be read from across the desk.
         case .updateFailed: return 8.0
         case .updated: return 4.0
+        case .learned: return 2.5
         case .failed: return 3.5
         default: return 1.0
         }
@@ -136,6 +140,11 @@ private struct PillContentView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.yellow)
                 Text(SelfUpdater.failedText(reason: reason))
+                    .lineLimit(1)
+            case .learned(let term):
+                Image(systemName: "text.badge.checkmark")
+                    .foregroundStyle(.green)
+                Text("Learned: \(trailing(term, 40))")
                     .lineLimit(1)
             case .updated(let version):
                 Image(systemName: "checkmark.circle.fill")
