@@ -17,6 +17,11 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var isWorking = false
     /// The last thing that went wrong, in a sentence. Nil once something works.
     @Published var error: String?
+    /// The Tidy-up setting. Local to this Mac, kept in UserDefaults, read by
+    /// the stop pipeline at every dictation (see CleanupMode).
+    @Published var cleanupMode: CleanupMode = CleanupMode.current {
+        didSet { CleanupMode.current = cleanupMode }
+    }
 
     private let flow: FlowClient
 

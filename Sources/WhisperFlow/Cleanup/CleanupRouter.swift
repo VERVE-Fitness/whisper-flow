@@ -6,12 +6,47 @@ struct CleanupResult: Sendable {
     /// True when guard rails discarded the LLM output and fell back to raw.
     let fellBackToRaw: Bool
     let durationMs: Int
+    /// "rules", "model" or "model_speculative" (the last is set by the stop
+    /// pipeline when it used a clean-up it started before the final text was
+    /// in). For the usage log.
+    var path: String = "model"
+    /// Words `NameFixer` changed in `finalize`. For the usage log.
+    var namesFixed: Int = 0
 }
 
-/// Picks the best available cleanup backend:
-/// FoundationModels (Apple Intelligence) -> Ollama -> Passthrough.
-/// Applies guard rails: empty output, output > 1.6x raw length, error, or
-/// >10s timeout all fall back to the raw transcript.
+/// The words the deterministic passes know about, read once per dictation.
+/// Injectable so tests and the bench can run without the person's own
+/// lexicon or phrase list.
+struct CleanupVocabulary: Sendable {
+    var dictionary: [String]
+    var corrections: [String: String]
+    var phrases: [FlowPhrase]
+
+    static var current: CleanupVocabulary {
+        CleanupVocabulary(dictionary: UserLexicon.shared.dictionary,
+                          corrections: UserLexicon.shared.corrections,
+                          phrases: PhraseStore.shared.phrases)
+    }
+
+    /// Only what is compiled into the app.
+    static let builtinOnly = CleanupVocabulary(dictionary: BuiltinLexicon.dictionary,
+                                               corrections: BuiltinLexicon.corrections,
+                                               phrases: [])
+}
+
+/// Two paths since December 2026.
+///
+/// Rules (the default "Fast" setting, whenever `CleanupPlan` says the model is
+/// not needed): fillers and stutters out, then `finalize`. No backend call, no
+/// waiting, microseconds.
+///
+/// Model: picks the best available backend,
+/// FoundationModels (Apple Intelligence) -> Ollama -> Passthrough,
+/// and applies guard rails: empty output, output > 1.6x raw length, error, or
+/// >10s timeout all fall back to the raw transcript. Then `finalize`.
+///
+/// Both paths end in the same `finalize`, so dictionary corrections, names,
+/// phrases, self-corrections and numbers come out the same whichever ran.
 struct CleanupRouter: Sendable {
     private let foundation = FoundationModelsCleanup()
     private let ollama = OllamaCleanup()
@@ -24,13 +59,30 @@ struct CleanupRouter: Sendable {
         return passthrough
     }
 
-    /// - Parameter context: recent document text before the caret, captured
-    ///   once at recording start; passed through to the LLM backend for
-    ///   spelling reference only (feature: context-aware spelling).
-    func clean(_ rawInput: String, context: String? = nil) async -> CleanupResult {
-        let start = Date()
+    /// Get the model ready for a clean-up that is probably coming (see
+    /// CleanupBackend.prepare). Fire and forget from the caller's side.
+    func prepare(vocabulary: CleanupVocabulary? = nil) async {
         let backend = await resolveBackend()
-        let phrases = PhraseStore.shared.phrases
+        await backend.prepare(dictionary: (vocabulary ?? .current).dictionary)
+    }
+
+    /// - Parameters:
+    ///   - context: recent document text before the caret, captured once at
+    ///     recording start; passed through to the LLM backend for spelling
+    ///     reference only (feature: context-aware spelling).
+    ///   - mode: the Tidy-up setting. `.alwaysModel` is the behaviour before
+    ///     December 2026.
+    ///   - screenTerms: names read from around the cursor at key-down. Used
+    ///     ONLY by the deterministic name fixer in `finalize`, never given to
+    ///     the model (see the 5 Sep 2026 note below).
+    ///   - vocabulary: nil reads the person's lexicon and phrases.
+    ///   - isKnownWord: the English-word test for the name fixer.
+    func clean(_ rawInput: String, context: String? = nil, mode: CleanupMode = .alwaysModel,
+               screenTerms: [String] = [], vocabulary: CleanupVocabulary? = nil,
+               isKnownWord: @escaping @Sendable (String) -> Bool = { SpellCheck.isKnownWord($0) }) async -> CleanupResult {
+        let start = Date()
+        let vocab = vocabulary ?? .current
+        let phrases = vocab.phrases
         // Phrases are applied BEFORE the LLM sees the text, deterministically,
         // and are deliberately NOT handed to the model as vocabulary hints.
         // Niall's first live test (5 Sep 2026): "the tory rack is on the truck"
@@ -39,36 +91,35 @@ struct CleanupRouter: Sendable {
         // of product names as an invitation to use them. So the model gets
         // text with the phrases already right, and the personal dictionary
         // only; the invention guard below throws out any output that adds a
-        // phrase the speaker never said.
+        // phrase the speaker never said. The same lesson is why names read
+        // off the screen go to the deterministic name fixer only.
         let raw = PhraseMatcher.applyLogging(rawInput, phrases: phrases)
-        let dictionary = UserLexicon.shared.dictionary
-        let corrections = UserLexicon.shared.corrections
+        let dictionary = vocab.dictionary
+        let nameTerms = dictionary + screenTerms
 
         func elapsedMs() -> Int { Int(Date().timeIntervalSince(start) * 1000) }
-        // Deterministic dictionary corrections, self-correction stripping,
-        // and digit formatting all apply on EVERY path, including
-        // passthrough/raw fallback -- unlike the correctionCues-aware guard
-        // relaxation above, none of these three depend on an LLM backend
-        // being reachable at all. This matters in practice: the dictation
-        // that motivated stripStandaloneCorrections ("Maybe I should talk
-        // for five minutes. No scratch that. Say ten minutes.") landed on
-        // Passthrough because Ollama wasn't running, so the LLM-based
-        // correction handling above never ran -- raw text went straight
+        // Deterministic dictionary corrections, names, self-correction
+        // stripping and digit formatting all apply on EVERY path, including
+        // the rules path and passthrough/raw fallback -- none of them depend
+        // on an LLM backend being reachable at all. This matters in practice:
+        // the dictation that motivated stripStandaloneCorrections ("Maybe I
+        // should talk for five minutes. No scratch that. Say ten minutes.")
+        // landed on Passthrough because Ollama wasn't running, so the
+        // LLM-based correction handling never ran -- raw text went straight
         // through, cue and all.
-        func finalize(_ text: String, backendName: String, fellBackToRaw: Bool) -> CleanupResult {
-            let corrected = Self.applyCorrections(corrections, to: text)
-            // Phrases run here, next to the corrections map, for the same
-            // reason: every path reaches finalize, including passthrough and
-            // every guard-rail fallback, so "Tori" comes out right whether or
-            // not an LLM was reachable.
-            let phrased = PhraseMatcher.applyLogging(corrected, phrases: phrases)
-            let selfCorrected = Self.stripStandaloneCorrections(phrased)
-            let digitsFormatted = SpokenNumbers.convert(selfCorrected)
-            return CleanupResult(text: digitsFormatted, backendName: backendName, fellBackToRaw: fellBackToRaw, durationMs: elapsedMs())
+        func finalize(_ text: String, backendName: String, fellBackToRaw: Bool, path: String) -> CleanupResult {
+            let done = Self.finalize(text, vocabulary: vocab, nameTerms: nameTerms, isKnownWord: isKnownWord)
+            return CleanupResult(text: done.text, backendName: backendName, fellBackToRaw: fellBackToRaw,
+                                 durationMs: elapsedMs(), path: path, namesFixed: done.namesFixed)
         }
 
+        if mode == .fast, case .rules = CleanupPlan.decide(rawInput) {
+            return finalize(RuleCleanup.apply(raw), backendName: "rules", fellBackToRaw: false, path: "rules")
+        }
+
+        let backend = await resolveBackend()
         if backend is PassthroughCleanup {
-            return finalize(raw, backendName: passthrough.name, fellBackToRaw: false)
+            return finalize(raw, backendName: passthrough.name, fellBackToRaw: false, path: "model")
         }
 
         do {
@@ -76,83 +127,108 @@ struct CleanupRouter: Sendable {
             let cleaned = try await withTimeout(seconds: timeoutSeconds) {
                 try await backend.clean(raw, dictionary: dictionary, context: context)
             }
-            // Guard rails: empty or runaway output -> raw.
-            let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                FileHandle.standardError.write(Data("[cleanup] \(backend.name) returned empty output; using raw\n".utf8))
-                return finalize(raw, backendName: backend.name, fellBackToRaw: true)
+            if let fallbackReason = Self.guardRailFailure(raw: raw, cleaned: cleaned, dictionary: dictionary,
+                                                          phrases: phrases, backendName: backend.name) {
+                FileHandle.standardError.write(Data((fallbackReason + "\n").utf8))
+                return finalize(raw, backendName: backend.name, fellBackToRaw: true, path: "model")
             }
-            if Double(trimmed.count) > Double(raw.count) * 1.6 {
-                FileHandle.standardError.write(Data("[cleanup] \(backend.name) output \(trimmed.count) chars > 1.6x raw \(raw.count); using raw\n".utf8))
-                return finalize(raw, backendName: backend.name, fellBackToRaw: true)
-            }
-            // Content-retention guard: small local models sometimes delete whole
-            // clauses they judge to be noise, not just fillers. If the cleaned text
-            // keeps fewer than 60% of the raw's non-filler words, treat it as a
-            // content change and use the raw transcript instead. Short utterances
-            // (few content words) get a much stricter bar -- with only 1-3 words to
-            // begin with, losing even one is a bigger deal, and this is exactly
-            // where a small model is cheapest to hallucinate a one-word "answer"
-            // like turning "What's next?" into "Absolutely."
-            //
-            // Backtrack allowance: when the raw transcript contains a
-            // self-correction cue ("no wait", "scratch that", ...), the
-            // speaker deliberately abandons preceding words, so a lower
-            // retention bar is legitimate -- and the strict short-utterance
-            // 0.99 bar (meant for accidental 1-3-word deletions) doesn't fit
-            // an utterance that's deliberately discarding words.
-            let contentWordCount = Self.contentWordCount(raw)
-            let hasCorrectionCue = Self.containsCorrectionCue(raw)
-            // Dictionary allowance: when the cleaned text contains a
-            // dictionary term that the raw didn't, the LLM did exactly what
-            // the dictionary prompt asked — swapped a mishearing for the real
-            // term. The strict short-utterance 0.99 bar would reject that
-            // swap as a hallucination ("Devertory" → "VERVE Tori" loses the
-            // raw word), so dictionary-corrected utterances use the normal
-            // 0.6 bar instead. An answered question can't exploit this: an
-            // answer that happens to contain a dictionary word still has to
-            // clear retention over the rest of the utterance plus the
-            // additions and dropped-question guards.
-            let hasDictionaryCorrection = Self.introducedDictionaryTerm(raw: raw, cleaned: trimmed, dictionary: dictionary)
-            let retentionThreshold: Double = hasCorrectionCue
-                ? 0.35
-                : ((contentWordCount <= 4 && !hasDictionaryCorrection) ? 0.99 : 0.6)
-            let retention = Self.contentWordRetention(raw: raw, cleaned: trimmed, dictionary: dictionary)
-            if retention < retentionThreshold {
-                FileHandle.standardError.write(Data("[cleanup] \(backend.name) kept only \(Int(retention * 100))% of content words; using raw\n".utf8))
-                return finalize(raw, backendName: backend.name, fellBackToRaw: true)
-            }
-            // Additions guard: a faithful cleanup introduces almost no new words;
-            // an answered request does (e.g. "Here is a list: 1. 2. ..." echoes
-            // the request's words, passing retention, but adds its own framing).
-            if Self.addsTooManyNewWords(raw: raw, cleaned: trimmed, dictionary: dictionary) {
-                FileHandle.standardError.write(Data("[cleanup] \(backend.name) introduced too many new words (looks like an answer, not a cleanup); using raw\n".utf8))
-                return finalize(raw, backendName: backend.name, fellBackToRaw: true)
-            }
-            // Invention guard: a team phrase in the output that the speaker
-            // never said is the model reaching for a product name it knows.
-            // The phrase pass already ran on the raw, so anything the raw
-            // does not contain was not said in any spelling.
-            if let invented = Self.inventedPhrase(raw: raw, cleaned: trimmed, phrases: phrases) {
-                FileHandle.standardError.write(Data("[cleanup] \(backend.name) introduced the phrase \"\(invented)\" that was not said; using raw\n".utf8))
-                return finalize(raw, backendName: backend.name, fellBackToRaw: true)
-            }
-            // Dropped-question guard: the retention and additions guards are
-            // ratios over the WHOLE utterance, so a question buried at the end
-            // of an otherwise-long dictation can get answered without either
-            // ratio moving enough to trip -- most of the paragraph survives,
-            // and the answer's new words fit inside the 25% budget. A "?" in
-            // the raw transcript that vanished from the cleaned output is a
-            // much sharper, length-independent signal of exactly that.
-            if Self.droppedQuestion(raw: raw, cleaned: trimmed) {
-                FileHandle.standardError.write(Data("[cleanup] \(backend.name) dropped a question mark present in raw (looks like a question got answered instead of transcribing); using raw\n".utf8))
-                return finalize(raw, backendName: backend.name, fellBackToRaw: true)
-            }
-            return finalize(trimmed, backendName: backend.name, fellBackToRaw: false)
+            return finalize(cleaned.trimmingCharacters(in: .whitespacesAndNewlines),
+                            backendName: backend.name, fellBackToRaw: false, path: "model")
         } catch {
             FileHandle.standardError.write(Data("[cleanup] \(backend.name) failed (\(error.localizedDescription)); using raw\n".utf8))
-            return finalize(raw, backendName: backend.name, fellBackToRaw: true)
+            return finalize(raw, backendName: backend.name, fellBackToRaw: true, path: "model")
         }
+    }
+
+    /// The shared tail of both paths. Pure given its inputs.
+    static func finalize(_ text: String, vocabulary: CleanupVocabulary, nameTerms: [String],
+                         isKnownWord: (String) -> Bool) -> (text: String, namesFixed: Int) {
+        let corrected = applyCorrections(vocabulary.corrections, to: text)
+        // Names after the corrections map (an explicit correction always
+        // wins) and before the phrase pass (a phrase is a stronger, team-wide
+        // statement than a near miss).
+        let named = NameFixer.apply(corrected, terms: nameTerms, isKnownWord: isKnownWord)
+        // Phrases run here, next to the corrections map, for the same
+        // reason: every path reaches finalize, including passthrough and
+        // every guard-rail fallback, so "Tori" comes out right whether or
+        // not an LLM was reachable.
+        let phrased = PhraseMatcher.applyLogging(named.text, phrases: vocabulary.phrases)
+        let selfCorrected = stripStandaloneCorrections(phrased)
+        let digitsFormatted = SpokenNumbers.convert(selfCorrected)
+        return (digitsFormatted, named.fixes)
+    }
+
+    /// The model path's guard rails. Nil when the output is fit to use;
+    /// otherwise the log line saying why it was thrown away.
+    static func guardRailFailure(raw: String, cleaned: String, dictionary: [String],
+                                 phrases: [FlowPhrase], backendName: String) -> String? {
+        // Guard rails: empty or runaway output -> raw.
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "[cleanup] \(backendName) returned empty output; using raw"
+        }
+        if Double(trimmed.count) > Double(raw.count) * 1.6 {
+            return "[cleanup] \(backendName) output \(trimmed.count) chars > 1.6x raw \(raw.count); using raw"
+        }
+        // Content-retention guard: small local models sometimes delete whole
+        // clauses they judge to be noise, not just fillers. If the cleaned text
+        // keeps fewer than 60% of the raw's non-filler words, treat it as a
+        // content change and use the raw transcript instead. Short utterances
+        // (few content words) get a much stricter bar -- with only 1-3 words to
+        // begin with, losing even one is a bigger deal, and this is exactly
+        // where a small model is cheapest to hallucinate a one-word "answer"
+        // like turning "What's next?" into "Absolutely."
+        //
+        // Backtrack allowance: when the raw transcript contains a
+        // self-correction cue ("no wait", "scratch that", ...), the
+        // speaker deliberately abandons preceding words, so a lower
+        // retention bar is legitimate -- and the strict short-utterance
+        // 0.99 bar (meant for accidental 1-3-word deletions) doesn't fit
+        // an utterance that's deliberately discarding words.
+        let contentWordCount = Self.contentWordCount(raw)
+        let hasCorrectionCue = Self.containsCorrectionCue(raw)
+        // Dictionary allowance: when the cleaned text contains a
+        // dictionary term that the raw didn't, the LLM did exactly what
+        // the dictionary prompt asked — swapped a mishearing for the real
+        // term. The strict short-utterance 0.99 bar would reject that
+        // swap as a hallucination ("Devertory" → "VERVE Tori" loses the
+        // raw word), so dictionary-corrected utterances use the normal
+        // 0.6 bar instead. An answered question can't exploit this: an
+        // answer that happens to contain a dictionary word still has to
+        // clear retention over the rest of the utterance plus the
+        // additions and dropped-question guards.
+        let hasDictionaryCorrection = Self.introducedDictionaryTerm(raw: raw, cleaned: trimmed, dictionary: dictionary)
+        let retentionThreshold: Double = hasCorrectionCue
+            ? 0.35
+            : ((contentWordCount <= 4 && !hasDictionaryCorrection) ? 0.99 : 0.6)
+        let retention = Self.contentWordRetention(raw: raw, cleaned: trimmed, dictionary: dictionary)
+        if retention < retentionThreshold {
+            return "[cleanup] \(backendName) kept only \(Int(retention * 100))% of content words; using raw"
+        }
+        // Additions guard: a faithful cleanup introduces almost no new words;
+        // an answered request does (e.g. "Here is a list: 1. 2. ..." echoes
+        // the request's words, passing retention, but adds its own framing).
+        if Self.addsTooManyNewWords(raw: raw, cleaned: trimmed, dictionary: dictionary) {
+            return "[cleanup] \(backendName) introduced too many new words (looks like an answer, not a cleanup); using raw"
+        }
+        // Invention guard: a team phrase in the output that the speaker
+        // never said is the model reaching for a product name it knows.
+        // The phrase pass already ran on the raw, so anything the raw
+        // does not contain was not said in any spelling.
+        if let invented = Self.inventedPhrase(raw: raw, cleaned: trimmed, phrases: phrases) {
+            return "[cleanup] \(backendName) introduced the phrase \"\(invented)\" that was not said; using raw"
+        }
+        // Dropped-question guard: the retention and additions guards are
+        // ratios over the WHOLE utterance, so a question buried at the end
+        // of an otherwise-long dictation can get answered without either
+        // ratio moving enough to trip -- most of the paragraph survives,
+        // and the answer's new words fit inside the 25% budget. A "?" in
+        // the raw transcript that vanished from the cleaned output is a
+        // much sharper, length-independent signal of exactly that.
+        if Self.droppedQuestion(raw: raw, cleaned: trimmed) {
+            return "[cleanup] \(backendName) dropped a question mark present in raw (looks like a question got answered instead of transcribing); using raw"
+        }
+        return nil
     }
 
     /// Fraction of the raw transcript's distinct non-filler words that still

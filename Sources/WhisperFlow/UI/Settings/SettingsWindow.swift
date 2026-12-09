@@ -81,7 +81,7 @@ struct SettingsWindow: View {
     @ViewBuilder
     private var detail: some View {
         switch selection {
-        case .dictation: DictationSettingsView(accessibility: state.accessibility)
+        case .dictation: DictationSettingsView(accessibility: state.accessibility, model: model)
         case .meetings: MeetingsSettingsView(model: model)
         case .dictionary: DictionarySettingsView(model: model)
         case .snippets: SnippetsSettingsView(model: model)

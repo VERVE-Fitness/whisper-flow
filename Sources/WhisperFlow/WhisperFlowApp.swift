@@ -25,6 +25,17 @@ enum WhisperFlowMain {
             let exitCode = runCLIStreamingSimulation(path: args[idx + 1])
             exit(exitCode)
         }
+        if let idx = args.firstIndex(of: "--cleanup-bench") {
+            guard idx + 1 < args.count else {
+                FileHandle.standardError.write(Data("error: --cleanup-bench requires a path to a text file, one transcript per line\n".utf8))
+                exit(2)
+            }
+            var terms: [String] = []
+            if let i = args.firstIndex(of: "--terms"), i + 1 < args.count {
+                terms = args[i + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            }
+            exit(CleanupBench.run(path: args[idx + 1], screenTerms: terms))
+        }
         if args.contains("--list-input-devices") {
             exit(runCLIListInputDevices())
         }
@@ -276,7 +287,7 @@ private func runCLITranscription(path: String, rawOnly: Bool) -> Int32 {
             var cleanedText = raw
             if !rawOnly {
                 let router = CleanupRouter()
-                let result = await router.clean(raw)
+                let result = await router.clean(raw, mode: CleanupMode.current)
                 cleanupMs = result.durationMs
                 backendName = result.backendName + (result.fellBackToRaw ? " (fallback-to-raw)" : "")
                 cleanedText = TextNormalizer.normalizeSentenceSpacing(result.text)

@@ -8,6 +8,7 @@ import AppKit
 struct DictationSettingsView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var accessibility: AccessibilityPermission
+    @ObservedObject var model: SettingsModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -75,6 +76,17 @@ struct DictationSettingsView: View {
                     Button("Open Login Items settings") { SMAppService.openSystemSettingsLoginItems() }
                         .buttonStyle(.link)
                 }
+            }
+
+            SettingsBlock(title: "Tidy-up",
+                          caption: "Fast tidies most dictations with simple rules the moment you let go of the key, and only asks the language model when you correct yourself mid-sentence or dictate a list. Always use the model is slower, about two seconds a dictation, and is how the app worked before.") {
+                Picker("Tidy-up", selection: $model.cleanupMode) {
+                    ForEach(CleanupMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
             }
 
             SettingsBlock(title: "Cleanup model",
