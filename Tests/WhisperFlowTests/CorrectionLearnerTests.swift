@@ -144,3 +144,85 @@ final class PhraseSuggestionClientTests: XCTestCase {
     }
 
 }
+
+/// The watch's evaluation: every separate edit near our insertion, each
+/// judged on its own by the same guards. Pure, so no accessibility needed.
+final class CorrectionEvaluateTests: XCTestCase {
+    private typealias C = CorrectionLearner.Evaluation.Correction
+
+    func testTwoSeparateFixesAreEachLearned() {
+        let inserted = "Ask giusepe to send the vervey pulse quote to kasy today"
+        let e = CorrectionLearner.evaluate(baseline: "Hi team. " + inserted + ".",
+                                           after: "Hi team. Ask Giuseppe to send the VERVE Pulse quote to Kasey today.",
+                                           inserted: inserted)
+        XCTAssertEqual(e.corrections, [C(from: "giusepe", to: "Giuseppe"),
+                                       C(from: "vervey", to: "VERVE"),
+                                       C(from: "kasy", to: "Kasey")])
+        XCTAssertEqual(e.rejections, [])
+    }
+
+    /// One good fix and one rewrite: the fix is learned, the rewrite is not,
+    /// and the rewrite does not spoil the fix (the old single-run diff saw
+    /// one big change and threw both away).
+    func testAGoodFixSurvivesABadEditElsewhereInTheInsertion() {
+        let inserted = "send the tory rack to the gym on monday and the bench later"
+        let e = CorrectionLearner.evaluate(baseline: inserted,
+                                           after: "send the Tori rack to the gym on monday and something completely different was written here instead",
+                                           inserted: inserted)
+        XCTAssertEqual(e.corrections, [C(from: "tory", to: "Tori")])
+        XCTAssertEqual(e.rejections, ["too_long"])
+    }
+
+    func testEditsToTheirOwnTextFarFromOurInsertionAreIgnored() {
+        let inserted = "the rack ships Monday"
+        let e = CorrectionLearner.evaluate(baseline: "Dear Nathon, some words of my own here. " + inserted,
+                                           after: "Dear Nathan, some words of my own here. " + inserted,
+                                           inserted: inserted)
+        XCTAssertEqual(e, CorrectionLearner.Evaluation(corrections: [], rejections: []))
+    }
+
+    func testEachGuardNamesItself() {
+        func reason(_ before: String, _ after: String, inserted: String? = nil) -> [String] {
+            CorrectionLearner.evaluate(baseline: before, after: after, inserted: inserted ?? before).rejections
+        }
+        XCTAssertEqual(reason("the rack ships", "the rack ships Monday"), ["insert_or_delete"])
+        XCTAssertEqual(reason("we were there today", "we were their today"), ["not_a_name"])
+        XCTAssertEqual(reason("and the rack", "And Tho rack"), ["stop_words"])
+        XCTAssertEqual(reason("the ab rack", "the Abs rack"), ["too_short"])
+        XCTAssertEqual(reason("we shipped the treadmill", "we shipped the Kettlebell"), ["not_a_neighbour"])
+        XCTAssertEqual(reason("we need one two three four five now", "we need Alpha Bravo Charlie Delta Echo now"), ["too_long"])
+    }
+
+    func testNotOursWhenTheEditedWordWasNeverInserted() {
+        let r = CorrectionLearner.judge(fromWords: ["tory"], toWords: ["Tori"], insertedWords: ["rack"])
+        guard case .failure(let reason) = r else { return XCTFail("expected a rejection") }
+        XCTAssertEqual(reason, .notOurs)
+    }
+
+    func testThePasteHasToBeFoundInTheBaseline() {
+        XCTAssertEqual(CorrectionLearner.evaluate(baseline: "something else", after: "Something Else entirely",
+                                                  inserted: "the tory rack").rejections, ["paste_not_found"])
+    }
+
+    func testNoChangeIsNothing() {
+        XCTAssertEqual(CorrectionLearner.evaluate(baseline: "the tory rack", after: "the tory rack",
+                                                  inserted: "the tory rack"),
+                       CorrectionLearner.Evaluation(corrections: [], rejections: []))
+    }
+
+    func testTheWordDiffFindsEveryChangedPlace() {
+        let hunks = CorrectionLearner.diffHunks(["a", "b", "c", "d", "e"], ["a", "X", "c", "d", "Y", "Z"])
+        XCTAssertEqual(hunks, [CorrectionLearner.Hunk(before: 1..<2, after: 1..<2),
+                               CorrectionLearner.Hunk(before: 4..<5, after: 4..<6)])
+        XCTAssertEqual(CorrectionLearner.diffHunks(["a", "b"], ["A", "B"]), [])
+    }
+
+    func testALongDocumentIsDiffedAroundTheInsertionOnly() {
+        let filler = Array(repeating: "word", count: 4_000).joined(separator: " ")
+        let inserted = "please call giusepe tomorrow"
+        let e = CorrectionLearner.evaluate(baseline: filler + " " + inserted + " " + filler,
+                                           after: filler + " please call Giuseppe tomorrow " + filler,
+                                           inserted: inserted)
+        XCTAssertEqual(e.corrections, [C(from: "giusepe", to: "Giuseppe")])
+    }
+}

@@ -37,6 +37,38 @@ enum UsageLog {
         let stt_finish_ms: Int?
         let batch_ms: Int?
         let insert_ms: Int?
+        /// December 2026, for the "faster" work. Optional and omitted when
+        /// nil, like the stage timings above.
+        /// `total_ms`: stop press to the text being in place (or to the
+        /// dictation being thrown away): the wait the person feels.
+        let total_ms: Int?
+        /// How long the mic actually stayed open after release.
+        let tail_ms: Int?
+        /// "rules", "model" or "model_speculative".
+        let cleanup_path: String?
+        /// Frontmost app bundle id at key-down, and its kind (see AppKind).
+        let app: String?
+        let app_kind: String?
+        /// How many names were read from around the cursor. A count only:
+        /// the names themselves are never written down.
+        let context_terms: Int?
+        /// Words the name fixer changed.
+        let names_fixed: Int?
+        /// What CaretFit did: "none", "lower", "nostop" or "lower+nostop".
+        let caret_fit: String?
+    }
+
+    /// The December 2026 additions, grouped so call sites can fill in what
+    /// they know and leave the rest nil.
+    struct Extras {
+        var totalMs: Int?
+        var tailMs: Int?
+        var cleanupPath: String?
+        var app: String?
+        var appKind: String?
+        var contextTerms: Int?
+        var namesFixed: Int?
+        var caretFit: String?
     }
 
     static var logURL: URL {
@@ -79,7 +111,8 @@ enum UsageLog {
                        rawText: String = "", cleanedText: String = "",
                        sttConfidence: Double? = nil, rms: Double? = nil,
                        inputDevice: String? = nil, outcome: String = "inserted",
-                       sttFinishMs: Int? = nil, batchMs: Int? = nil, insertMs: Int? = nil) {
+                       sttFinishMs: Int? = nil, batchMs: Int? = nil, insertMs: Int? = nil,
+                       extras: Extras = Extras()) {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let entry = Entry(ts: iso.string(from: Date()), mode: mode, audio_seconds: audioSeconds,
@@ -88,7 +121,10 @@ enum UsageLog {
                           raw_text: String(rawText.prefix(200)), cleaned_text: String(cleanedText.prefix(200)),
                           input_device: inputDevice,
                           stt_confidence: sttConfidence, rms: rms, outcome: outcome,
-                          stt_finish_ms: sttFinishMs, batch_ms: batchMs, insert_ms: insertMs)
+                          stt_finish_ms: sttFinishMs, batch_ms: batchMs, insert_ms: insertMs,
+                          total_ms: extras.totalMs, tail_ms: extras.tailMs, cleanup_path: extras.cleanupPath,
+                          app: extras.app, app_kind: extras.appKind, context_terms: extras.contextTerms,
+                          names_fixed: extras.namesFixed, caret_fit: extras.caretFit)
         do {
             let dir = logURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

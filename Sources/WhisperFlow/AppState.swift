@@ -151,7 +151,20 @@ final class AppState: ObservableObject {
     /// The read runs off the main actor (an unresponsive target app used to
     /// freeze the start of the recording), so what is held here is the task,
     /// not the text; the cleanup stage awaits it long after it has finished.
-    private var focusContextTask: Task<String?, Never>?
+    /// Since December 2026 the read also takes the text after the caret, the
+    /// frontmost app and names from the focused window (FocusContext.Snapshot).
+    private var focusContextTask: Task<FocusContext.Snapshot, Never>?
+    /// The frontmost app at key-down, read on the main actor so it is right
+    /// even when the accessibility read fails.
+    private var keyDownApp: String?
+    /// Set the first time the planner says this recording will need the
+    /// model, so the model is warmed once per dictation, not per partial.
+    private var preparedThisRecording = false
+    /// A model clean-up started at key release on the text the pill was
+    /// showing, before the final pass was in (see stopRecording). Held here
+    /// so the watchdog can cancel it. It only ever returns a result: it has
+    /// no way to insert text on its own.
+    private var speculativeCleanup: Task<CleanupResult, Never>?
     /// Defense-in-depth against stopRecording() being entered twice for one
     /// dictation: the actual observed cause was duplicate flagsChanged
     /// delivery (see HotkeyManager.lastHandledFlagsTimestamp), now deduped at
@@ -198,11 +211,10 @@ final class AppState: ObservableObject {
     /// purpose: it runs alongside cleanup and must never be the reason a
     /// dictation feels slow.
     static let backgroundRefreshTimeout: TimeInterval = 2
-    /// Keep the mic open this long after the key is released: people let go
-    /// of the key on the last syllable, and the sliding-window decoder needs
-    /// the trailing silence to commit the final word. 400 ms since week 3,
-    /// alongside the silence pad and the batch re-check in TranscriptChoice.
-    private static var releaseTailNanoseconds: UInt64 { TranscriptChoice.releaseTailNanoseconds }
+    /// The mic stays open after the key is released: people let go of the
+    /// key on the last syllable. 400 ms flat from week 3; since December 2026
+    /// it ends as soon as the mic has been quiet for 200 ms (see ReleaseTail),
+    /// and falls back to the 400 ms when there is no level to go on.
 
     var isRecording: Bool { phase == .recording }
     /// `.error` is deliberately recordable: an error is a message about the
@@ -350,6 +362,10 @@ final class AppState: ObservableObject {
         refreshFlowIdentity()
         resumePendingUploads()
         startCalendarPrompts()
+
+        CorrectionLearner.onLearned = { [weak self] term in
+            self?.showLearnedIfFree(term)
+        }
 
         pill.onTapStop = { [weak self] in
             guard let self else { return }
@@ -514,8 +530,15 @@ final class AppState: ObservableObject {
         lastSttMs = nil
         lastCleanupMs = nil
         recordStart = Date()
+        preparedThisRecording = false
+        speculativeCleanup?.cancel()
+        speculativeCleanup = nil
         focusContextTask?.cancel()
-        focusContextTask = accessibility.isTrusted ? Task { await FocusContext.captureBeforeCaret() } : nil
+        let frontApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        keyDownApp = frontApp
+        focusContextTask = accessibility.isTrusted
+            ? Task.detached { await FocusContext.captureSnapshot(bundleID: frontApp) }
+            : nil
 
         if mode != .window {
             pill.show(.listening(partial: ""))
@@ -547,6 +570,7 @@ final class AppState: ObservableObject {
                     if self.currentMode != .window {
                         self.pill.update(.listening(partial: partial.displayText))
                     }
+                    self.prepareModelIfNeeded(for: partial.displayText)
                 }
             }
             await MainActor.run {
@@ -619,6 +643,46 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Runs the planner on a streaming partial (pure and cheap). The first
+    /// time it says this dictation will need the model, the model is warmed
+    /// in the background, so by the time the key is released the expensive
+    /// part of the model path is already done.
+    private func prepareModelIfNeeded(for partial: String) {
+        guard isRecording, !preparedThisRecording, CleanupMode.current == .fast else { return }
+        let normalized = TextNormalizer.normalizeSentenceSpacing(partial)
+        guard CleanupPlan.decide(normalized).needsModel else { return }
+        preparedThisRecording = true
+        let router = self.router
+        Task.detached(priority: .userInitiated) { await router.prepare() }
+    }
+
+    /// Waits out the release tail (see ReleaseTail) and returns how long it
+    /// actually waited, in ms.
+    private func waitReleaseTail() async -> Int {
+        let tailStart = Date()
+        let recordingStartedAt = recordStart
+        while true {
+            let now = Date()
+            let sinceRelease = Int(now.timeIntervalSince(tailStart) * 1000)
+            let level = capture.speechLevel
+            let sinceSpeech = ReleaseTail.msSinceSpeech(now: now, buffersDelivered: level.buffersDelivered,
+                                                        lastBufferAt: level.lastBufferAt,
+                                                        lastSpeechAt: level.lastSpeechAt,
+                                                        recordingStartedAt: recordingStartedAt)
+            if ReleaseTail.shouldEnd(msSinceRelease: sinceRelease, msSinceSpeech: sinceSpeech) || Task.isCancelled {
+                return sinceRelease
+            }
+            try? await Task.sleep(nanoseconds: UInt64(ReleaseTail.pollMs) * 1_000_000)
+        }
+    }
+
+    /// Shows "Learned: <term>" only when the pill has nothing else to say:
+    /// no dictation, clean-up, meeting or update in progress.
+    private func showLearnedIfFree(_ term: String) {
+        guard !isRecording, !isStopping, phase != .cleaning, !meetings.isRecording, !isInstallingUpdate else { return }
+        pill.show(.learned(term: term))
+    }
+
     private func stopRecording() {
         // isStopping is set here, unconditionally, before isRecording is even
         // read -- if two calls somehow land back to back (see isStopping's
@@ -638,6 +702,35 @@ final class AppState: ObservableObject {
         refreshFromFlow(reason: "stop")
         let mode = currentMode
         let stopPressedAt = Date()
+        let cleanupMode = CleanupMode.current
+        let snapshotTask = focusContextTask
+        let appBundleID = keyDownApp
+        let router = self.router
+        // Start the model now if it is going to be needed, on the text the
+        // pill is showing, in parallel with the release tail, the engine
+        // stop, the final pass and the batch re-check (about 600 ms that the
+        // model used to wait behind). If the final text comes out the same,
+        // its answer is used as is; if not, it is cancelled and the normal
+        // path runs on the final text. It returns a result and nothing else:
+        // only this pipeline, behind its generation guards, inserts text.
+        speculativeCleanup?.cancel()
+        speculativeCleanup = nil
+        var speculativeInput: String?
+        if cleanupMode == .fast {
+            let partial = TextNormalizer.normalizeSentenceSpacing(rawTranscript)
+            if !partial.isEmpty, CleanupPlan.decide(partial).needsModel {
+                speculativeInput = partial
+                speculativeCleanup = Task.detached(priority: .userInitiated) {
+                    let snapshot = await snapshotTask?.value
+                    guard !Task.isCancelled else {
+                        return CleanupResult(text: partial, backendName: "-", fellBackToRaw: true, durationMs: 0)
+                    }
+                    return await router.clean(partial, context: snapshot?.before, mode: cleanupMode,
+                                              screenTerms: snapshot?.screenTerms ?? [])
+                }
+            }
+        }
+        let speculative = speculativeCleanup
         // Snapshot the handles now; the watchdog or a later dictation may
         // replace the fields while this pipeline is still awaiting.
         let streamTask = streamStartTask
@@ -681,6 +774,8 @@ final class AppState: ObservableObject {
                 // dictation after it stalled in the same place.
                 self.stopTask?.cancel()
                 self.stopTask = nil
+                self.speculativeCleanup?.cancel()
+                self.speculativeCleanup = nil
                 self.capture.stop()
                 self.backend.resetStream()
                 self.feedTask = nil
@@ -695,6 +790,10 @@ final class AppState: ObservableObject {
 
         stopTask = Task {
             defer {
+                // An unused or abandoned speculative clean-up must not keep
+                // the model busy for the next dictation.
+                speculative?.cancel()
+                if speculativeCleanup == speculative { speculativeCleanup = nil }
                 if stopGeneration == generation {
                     isStopping = false
                     stopTask = nil
@@ -722,8 +821,17 @@ final class AppState: ObservableObject {
                 return
             }
             guard current() else { return }
-            try? await Task.sleep(nanoseconds: Self.releaseTailNanoseconds)
+            let tailMs = await waitReleaseTail()
             guard current() else { return }
+            func totalMs() -> Int { Int(Date().timeIntervalSince(stopPressedAt) * 1000) }
+            let appKind = AppKind.from(bundleID: appBundleID).rawValue
+            /// What every usage row from here on knows, whatever its outcome.
+            func extras(path: String? = nil, contextTerms: Int? = nil, namesFixed: Int? = nil,
+                        caretFit: String? = nil) -> UsageLog.Extras {
+                UsageLog.Extras(totalMs: totalMs(), tailMs: tailMs, cleanupPath: path,
+                                app: appBundleID, appKind: appKind, contextTerms: contextTerms,
+                                namesFixed: namesFixed, caretFit: caretFit)
+            }
             let audioSeconds = capture.capturedSeconds
             let deviceName = capture.activeDevice?.name ?? "?"
             // A capture that gave up on a silent device logs both names, so
@@ -843,7 +951,7 @@ final class AppState: ObservableObject {
                                 rawText: "", cleanedText: "",
                                 inputDevice: deviceLabel,
                                 outcome: finishStalled ? "stt_stalled" : "discard_empty",
-                                sttFinishMs: sttFinishMs)
+                                sttFinishMs: sttFinishMs, extras: extras())
                 return
             }
             var raw = TextNormalizer.normalizeSentenceSpacing(rawSource)
@@ -869,7 +977,7 @@ final class AppState: ObservableObject {
                                 sttMs: sttMs, cleanupMs: 0, cleanupBackend: "-",
                                 rawText: raw, cleanedText: "",
                                 rms: Double(rms), inputDevice: deviceLabel, outcome: "discard_silence",
-                                sttFinishMs: sttFinishMs)
+                                sttFinishMs: sttFinishMs, extras: extras())
                 return
             }
 
@@ -913,7 +1021,8 @@ final class AppState: ObservableObject {
                                         sttConfidence: sttConfidence, rms: rms.map(Double.init),
                                         inputDevice: deviceLabel, outcome: "discard_low_confidence",
                                         sttFinishMs: sttFinishMs,
-                                        batchMs: Int(Date().timeIntervalSince(batchT0) * 1000))
+                                        batchMs: Int(Date().timeIntervalSince(batchT0) * 1000),
+                                        extras: extras())
                         return
                     }
                     batchText = TextNormalizer.normalizeSentenceSpacing(batch.text)
@@ -964,16 +1073,42 @@ final class AppState: ObservableObject {
                                 rawText: raw, cleanedText: snippetText,
                                 sttConfidence: sttConfidence, rms: rms.map(Double.init),
                                 inputDevice: deviceLabel, outcome: "snippet",
-                                sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs)
+                                sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
+                                extras: extras(path: "snippet"))
                 return
             }
 
-            let focusContext = await focusContextTask?.value ?? nil
+            // The key-down snapshot finished long ago (it is capped at 0.6 s
+            // and started when the key went down).
+            let snapshot = await snapshotTask?.value
             guard current() else { return }
-            let cleanResult = await router.clean(raw, context: focusContext)
+            let screenTerms = snapshot?.screenTerms ?? []
+            let cleanResult: CleanupResult
+            if let speculative, let speculativeInput, speculativeInput == raw {
+                // The final text is exactly what the early start was given,
+                // so its answer is this dictation's answer.
+                var result = await speculative.value
+                result.path = "model_speculative"
+                cleanResult = result
+            } else {
+                speculative?.cancel()
+                cleanResult = await router.clean(raw, context: snapshot?.before, mode: cleanupMode,
+                                                 screenTerms: screenTerms)
+            }
             trace("cleanup")
             guard current() else { return }
-            let cleanedText = TextNormalizer.normalizeSentenceSpacing(cleanResult.text)
+            var cleanedText = TextNormalizer.normalizeSentenceSpacing(cleanResult.text)
+            // Fit the text to where it lands (hotkey dictations only: window
+            // mode shows it in our own window, where there is no sentence to
+            // fit into).
+            var caretFit: String?
+            if mode != .window {
+                let fit = CaretFit.adjust(cleanedText, before: snapshot?.before, after: snapshot?.after,
+                                          terms: UserLexicon.shared.dictionary + screenTerms,
+                                          isKnownWord: SpellCheck.isKnownWord)
+                cleanedText = fit.text
+                caretFit = fit.code
+            }
             cleanedTranscript = cleanedText
             cleanupBackendName = cleanResult.backendName
             lastSttMs = sttMs
@@ -1017,7 +1152,11 @@ final class AppState: ObservableObject {
                             rms: rms.map(Double.init),
                             inputDevice: deviceLabel,
                             outcome: loggedOutcome,
-                            sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs)
+                            sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
+                            extras: extras(path: cleanResult.path,
+                                           contextTerms: snapshot.map { $0.screenTerms.count },
+                                           namesFixed: cleanResult.namesFixed,
+                                           caretFit: caretFit))
             trace("inserted")
             // One stat per dictation, so a log that has outgrown its 5 MB
             // budget is rotated during a long-running session and not only at

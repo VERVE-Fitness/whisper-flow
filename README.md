@@ -1,6 +1,6 @@
 # Whisper Flow
 
-Fully local macOS voice dictation (privacy-first Wispr Flow clone). Menu-bar accessory app: mic → streaming Parakeet transcription (Core ML on the Neural Engine, via [FluidAudio](https://github.com/FluidInference/FluidAudio)) → LLM cleanup on stop → text inserted at the cursor in whatever app has focus. No audio or text ever leaves the machine. Network access: the one-time Parakeet model download from HuggingFace, the one-time `llama3.2:3b` pull through the embedded Ollama, calls to that Ollama on 127.0.0.1, a request to the GitHub releases API every 6 h to show "Update available" in the menu, and the release zip itself when somebody clicks that menu item.
+Fully local macOS voice dictation (privacy-first Wispr Flow clone). Menu-bar accessory app: mic → streaming Parakeet transcription (Core ML on the Neural Engine, via [FluidAudio](https://github.com/FluidInference/FluidAudio)) → clean-up on stop (fixed rules first, Apple's on-device model only when the rules can't do it) → text inserted at the cursor in whatever app has focus. No audio or text ever leaves the machine. Network access: the one-time Parakeet model download from HuggingFace, the one-time `llama3.2:3b` pull through the embedded Ollama, calls to that Ollama on 127.0.0.1, a request to the GitHub releases API every 6 h to show "Update available" in the menu, and the release zip itself when somebody clicks that menu item.
 
 Requires Apple silicon and macOS 14 (Sonoma) or newer.
 
@@ -94,20 +94,37 @@ The app is signed with an Apple Development certificate, not Developer ID, and i
 
 ## Hotkeys and insertion
 
-- **Push-to-talk (Right Option, keyCode 61):** watched via both a global and a local `NSEvent` flagsChanged monitor, so it also fires when Whisper Flow's own UI has focus. Holds shorter than 150 ms are treated as accidental taps and ignored. The mic stays open 400 ms after release so the last word isn't clipped (see **Phrases and the last two seconds** below).
+- **Push-to-talk (Right Option, keyCode 61):** watched via both a global and a local `NSEvent` flagsChanged monitor, so it also fires when Whisper Flow's own UI has focus. Holds shorter than 150 ms are treated as accidental taps and ignored. The mic stays open after release so the last word isn't clipped: until it has been quiet for 200 ms, never less than 120 ms and never more than 400 ms (`STT/ReleaseTail.swift`; 400 ms flat when there is no mic level to go on). See **Phrases and the last two seconds** below.
 - **Hands-free (⌘ + Right Option):** a CGEvent tap swallows the finishing key press.
 - **Insertion:** on stop, the cleaned text is placed on the general pasteboard, a synthetic ⌘V is posted to the system HID event tap, and the previous clipboard contents are restored ~0.3 s later. The app never activates itself, so the target app keeps focus throughout. A floating, non-activating status pill shows Listening → Cleaning → Inserted (or "Didn't catch that" / "Didn't work: …").
 - **Watchdog:** if a stop is still in "Cleaning…" after 15 s, the state machine is reset so the next dictation works, and the pill says so. See **Reliability: the stop pipeline** below for the per-stage timeouts that should catch a stall long before it gets that far.
 
 ## Cleanup backends
 
-`CleanupRouter` picks the first available backend at each dictation:
+**Rules first (December 2026).** Most dictations are a plain sentence that needs nothing a language model does. `CleanupPlan.decide` (pure, in `Cleanup/CleanupPlan.swift`) looks at the transcript and sends it to the model only when:
+
+- a correction cue ("no wait", "scratch that", "actually") is still there after the rule that resolves whole-sentence corrections has run, or
+- it is a spoken list: "first/firstly" with "second/secondly", "number one" with "number two", or "bullet point".
+
+Everything else takes the rules path (`RuleCleanup`): fillers go (um, uh, uhm, umm, erm, er, hmm, mmm, mm, with their comma, and the sentence keeps its capital), a stuttered short word is said once ("the the", "to to", "I I"; never "that that" or "had had"), then the same deterministic passes as every other path (`CleanupRouter.finalize`). The rules path takes about 3 ms; the model takes 0.6 to 1 s. The usage log says which path ran (`cleanup_path`: `rules`, `model`, `model_speculative` or `snippet`) and the backend is logged as `rules`.
+
+**Setting: Dictation > Tidy-up.** "Fast (rules first)" is the default. "Always use the model" sends every dictation to the model, as before December 2026.
+
+**Faster model path.** When the planner first says a dictation will need the model (it runs on each streaming partial), the model is warmed in the background: `FoundationModelsCleanup.prepare` builds one session with the instructions and calls `prewarm()`. A prepared session is used once, only for the same dictionary and only within 120 s. Requests use greedy sampling with a response cap of about 1.6 times the input's tokens plus a margin. At key release, if the pill's text already needs the model, the clean-up starts straight away on that text; if the final text comes out exactly the same, that answer is used (`model_speculative`), otherwise it is cancelled and the normal path runs. It never inserts anything on its own.
+
+**Names on screen.** At key-down the app reads (off the main thread, capped at 0.6 s) 400 characters before the cursor, 200 after it, and names from the focused window (at most 300 elements, depth 12, 6,000 characters). `ContextTerms.extract` turns those into up to 80 names, the ones next to the cursor first. `NameFixer` fixes a near miss against those names and the dictionary ("Giusepe" to "Giuseppe", "netsuit" to "NetSuite") on every path. Screen names are never given to the model and never written anywhere: the usage log has the count only (`context_terms`, `names_fixed`). `CaretFit` then lowers the first letter when the cursor is mid-sentence and drops the final full stop when lowercase text follows (`caret_fit`).
+
+**Benchmark.** `WhisperFlow --cleanup-bench <file> [--terms "A,B"]` runs each line of a file through the planner, the rules path and (when available) the model cold and prepared, and prints the times and the medians. It uses only the built-in vocabulary. `Tests/Fixtures/cleanup-bench.txt` is a 20-line sample.
+
+When the model is needed, `CleanupRouter` picks the first available backend:
 
 1. **FoundationModels** — Apple Intelligence on-device model (macOS 26+, only when Apple Intelligence is enabled).
 2. **Ollama** — `llama3.2:3b` on the app-owned server at `http://127.0.0.1:11535`, temperature 0, `num_ctx 4096`. The model is warmed as soon as the server reports ready, and the router waits 25 s instead of 10 s when the model is not resident (`/api/ps`), so a cold first dictation on an 8 GB M1 no longer falls back to raw.
 
    **Keep-alive policy.** Cleanup p50 is 857 ms, but the first dictation after half an hour idle was 3.3–3.7 s every time: `keep_alive 30m` let the model unload (5–8 reloads a day in `ollama.log`) and the reload allocated a 32k context, 3.5 GB of KV cache. A Mac with **16 GiB or more holds the model resident** (`keep_alive` **`-1` as a JSON number** — Ollama parses a keep_alive *string* as a Go duration and rejects `"-1"` outright); below that it keeps `30m` and re-warms every 20 minutes so the window never expires while the app runs. `EmbeddedOllama.keepAlive` and `EmbeddedOllama.numCtx` are used by the warm-up **and** every request: Ollama keys a loaded model on its options, so a mismatch reloads the model per dictation. Measured on the running server: `context_length` 32768 → 4096, `size_vram` 5.96 GB → 2.55 GB.
 3. **Passthrough** — returns the raw transcript unchanged.
+
+Ollama and passthrough are the fallbacks for a Mac without Apple Intelligence (or when it fails).
 
 Guard rails: empty output, output longer than 1.6× the raw text, too few content words kept, too many new words, a dropped question mark, errors, or the timeout all fall back to the raw transcript (logged to stderr and the usage log). Deterministic passes (dictionary corrections, self-correction stripping, digit formatting) run on every path. Whole-sentence cue-led replacement ("… by Tuesday. Actually make that Wednesday.") only deletes the previous sentence when the replacement is at least half its length; shorter remainders are word-level swaps left for the LLM.
 
@@ -323,6 +340,8 @@ The phrase list also joins the dictionary hints the LLM sees. At Stop, every mee
 
 **Learning them.** `CorrectionLearner` now learns runs of up to four words replaced by up to four words, not just single words, so "vervey pulls" becoming "VERVE Pulse" is one correction. It keeps them locally as before **and** POSTs each new one to `POST /api/public/whisper/phrases/suggest` with the device token. Nothing becomes a team phrase until a person accepts it in the "Heard wrong" queue on `/whisper-settings`. A Mac with no token never calls at all.
 
+**How it watches (December 2026).** After an insert the learner reads the focused field off the main thread with short timeouts (value, then text-for-range up to 20,000 characters, then `AXManualAccessibility` once per app for Chrome and Electron apps). It takes a baseline (every 150 ms for up to 1.5 s, until our text shows up), then looks every 1.5 s for up to 60 s, stopping early when the field goes away, can't be read, shrinks by half or loses focus. Each separate edit near our text is judged on its own, so one good fix is learned even if something else nearby was rewritten. A learned word also goes into the dictionary, and the pill says "Learned: <word>" when it is free. Each watch writes one line to stderr with the app, the result code and counts, never the text.
+
 ### The missing last two seconds
 
 The sliding-window decoder commits words a window at a time, so the tail of a dictation can still be volatile when the key is released and never gets committed. Three changes together, with the judgement calls kept pure in `STT/TranscriptChoice.swift`:
@@ -391,7 +410,7 @@ Accessibility reads are bounded twice over: `AXUIElementSetMessagingTimeout(elem
 ## Telemetry and diagnostics
 
 Each dictation appends one JSONL line to `~/Library/Application Support/WhisperFlow/usage.jsonl`:
-`{ts, mode, audio_seconds, raw_chars, cleaned_chars, stt_ms, cleanup_ms, cleanup_backend, raw_text, cleaned_text, input_device, stt_confidence, rms, outcome, stt_finish_ms, batch_ms, insert_ms}`. Local file only. `stt_ms` is stop-press to final text; `stt_finish_ms`, `batch_ms` and `insert_ms` are the individual stages inside it. `input_device` reads `A → B` when the capture switched away from a silent device.
+`{ts, mode, audio_seconds, raw_chars, cleaned_chars, stt_ms, cleanup_ms, cleanup_backend, raw_text, cleaned_text, input_device, stt_confidence, rms, outcome, stt_finish_ms, batch_ms, insert_ms, total_ms, tail_ms, cleanup_path, app, app_kind, context_terms, names_fixed, caret_fit}` (the last eight since December 2026, left out when not known). `total_ms` is key release to the row being written; `tail_ms` is how long the mic stayed open after release; `app` is the frontmost app's bundle id and `app_kind` its type (email, chat, code, terminal, browser, document, other); `context_terms` and `names_fixed` are counts only. Local file only. `stt_ms` is stop-press to final text; `stt_finish_ms`, `batch_ms` and `insert_ms` are the individual stages inside it. `input_device` reads `A → B` when the capture switched away from a silent device.
 
 **`app.log`.** The app used to write no log of its own — every `[capture]`/`[stop]`/`[stt]` note went to stderr, which goes nowhere when the app is launched from Finder. `fd 2` is now redirected to `~/Library/Application Support/WhisperFlow/app.log` at launch (append mode, last 5 MB kept, rotated to `app.log.1`). The CLI harness modes (`--transcribe-file`, `--capture-test`, …) are **not** redirected: their output belongs in the terminal. The stop pipeline writes one line per stage:
 
