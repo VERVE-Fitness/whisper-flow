@@ -48,6 +48,21 @@ enum FocusContext {
     /// Each element in the walk gets less time than the caret queries: one
     /// slow element must not eat the whole quarter second.
     private static let walkMessagingTimeout: Float = 0.08
+    /// The text around the cursor must come back whenever it was readable,
+    /// so the walk for names only gets what is left of this much time since
+    /// the snapshot started, comfortably inside the 0.6 s hard cap (one slow
+    /// element can overrun the walk's deadline by its 0.08 s timeout).
+    static let walkBudgetSeconds: TimeInterval = 0.5
+    /// Under this much left, the walk is skipped altogether.
+    static let walkMinimumSeconds: TimeInterval = 0.05
+
+    /// How long the window walk may take, given when the snapshot started.
+    /// Nil means skip it. Pure, for the tests.
+    static func walkAllowance(elapsed: TimeInterval) -> TimeInterval? {
+        let left = walkBudgetSeconds - elapsed
+        guard left >= walkMinimumSeconds else { return nil }
+        return min(windowWalkSeconds, left)
+    }
 
     struct Snapshot: Sendable {
         var before: String?
@@ -84,6 +99,7 @@ enum FocusContext {
     /// The accessibility round trips themselves. Synchronous by nature (the
     /// API has no async form); never call it on the main actor.
     static func blockingSnapshot(bundleID: String?) -> Snapshot {
+        let started = Date()
         var snapshot = Snapshot.empty(bundleID: bundleID)
         let systemWide = AXUIElementCreateSystemWide()
         _ = AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
@@ -97,7 +113,13 @@ enum FocusContext {
         if !isSecure(element) {
             (snapshot.before, snapshot.after) = readAroundCaret(element)
         }
-        let window = windowStrings(from: element)
+        // Before December 2026 this read only the text before the cursor; if
+        // the walk for names pushed the whole snapshot past its hard cap,
+        // that text would be lost too. So the walk gets only the time left.
+        var window: [String] = []
+        if let allowance = walkAllowance(elapsed: Date().timeIntervalSince(started)) {
+            window = windowStrings(from: element, seconds: allowance)
+        }
         snapshot.screenTerms = ContextTerms.extract(before: snapshot.before, after: snapshot.after, window: window)
         return snapshot
     }
@@ -152,8 +174,10 @@ enum FocusContext {
     /// Breadth-first over the focused window, reading value, title and
     /// description only, inside the four hard caps above. Secure text fields
     /// are skipped outright.
-    static func windowStrings(from element: AXUIElement) -> [String] {
-        let deadline = Date().addingTimeInterval(windowWalkSeconds)
+    static func windowStrings(from element: AXUIElement, seconds: TimeInterval = windowWalkSeconds) -> [String] {
+        let deadline = Date().addingTimeInterval(seconds)
+        // The window lookup itself is part of the walk's time.
+        _ = AXUIElementSetMessagingTimeout(element, walkMessagingTimeout)
         var windowRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowRef) == .success,
               let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else { return [] }
