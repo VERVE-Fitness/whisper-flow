@@ -1,17 +1,26 @@
 import Foundation
+import AppKit
 import ApplicationServices
 
-/// Reads the text immediately before the caret in the frontmost focused
-/// element, via the Accessibility API, for use as spelling context by the
-/// cleanup LLM (feature: context-aware spelling). Best-effort only -- returns
-/// nil on any failure (no focused element, no caret, app doesn't support the
-/// parameterized string-for-range query, etc.), same posture as
+/// Reads what is around the cursor in the frontmost focused element, via the
+/// Accessibility API: the text before it (spelling context for the cleanup
+/// model, as before), the text after it (so `CaretFit` knows whether the
+/// sentence carries on), and names from the focused window (for
+/// `NameFixer`). Best-effort only -- every part comes back nil or empty on
+/// any failure (no focused element, no caret, an app that does not support
+/// the parameterized string-for-range query, etc.), same posture as
 /// TextInserter.characterBeforeCaret.
+///
+/// Uses only the Accessibility permission the app already has. No screen
+/// recording, no OCR. Nothing read here is ever written to a log or a file:
+/// the snapshot lives in memory for one dictation.
 enum FocusContext {
     /// How much text before the caret to capture. Large enough to give the
     /// LLM real spelling context (a sentence or two) without bloating the
     /// prompt.
     private static let maxContextChars = 400
+    /// How much text after the caret: enough to see how the sentence goes on.
+    private static let maxAfterChars = 200
 
     /// Per-call cap inside the accessibility API. An AX query is a synchronous
     /// round trip into ANOTHER process, and the default timeout is measured in
@@ -22,56 +31,170 @@ enum FocusContext {
     /// exactly like "this app can't answer" -- the case this code already
     /// handled by returning nil.
     static let messagingTimeout: Float = 0.3
-    /// Cap on the whole read, in case a target app answers each individual
-    /// query just inside the per-call timeout.
+    /// Cap on the caret read TextInserter does at insert time, in case a
+    /// target app answers each individual query just inside the per-call
+    /// timeout. That one is on the wait path, so it stays at half a second.
     static let overallTimeout: TimeInterval = 0.5
+    /// Cap on the whole key-down snapshot. Higher than the insert-time cap
+    /// because it runs while the person is speaking, so it costs no wait.
+    static let snapshotTimeout: TimeInterval = 0.6
 
-    /// Captured ONCE at recording start (see AppState.beginDictation) rather
-    /// than at stop time -- by the time recording stops, our own status pill
-    /// or transcript window may have taken focus, and re-reading then would
-    /// see the wrong element (or none).
-    ///
-    /// Runs off the main actor and returns nil rather than waiting forever:
-    /// this used to be a synchronous main-actor call, so a target app that
-    /// could not answer froze the pill, the hotkey tap and the start of the
-    /// recording itself.
-    static func captureBeforeCaret(timeout: TimeInterval = overallTimeout) async -> String? {
-        do {
-            return try await withHardTimeout(seconds: timeout) { blockingCaptureBeforeCaret() }
-        } catch {
-            FileHandle.standardError.write(Data("[ax] focus context read did not answer within \(timeout)s; dictating without spelling context\n".utf8))
-            return nil
+    /// Limits on the walk of the focused window for names. Hard caps, all
+    /// four: a browser window can hold tens of thousands of elements.
+    static let windowWalkMaxElements = 300
+    static let windowWalkMaxDepth = 12
+    static let windowWalkSeconds: TimeInterval = 0.25
+    static let windowWalkMaxChars = 6_000
+    /// Each element in the walk gets less time than the caret queries: one
+    /// slow element must not eat the whole quarter second.
+    private static let walkMessagingTimeout: Float = 0.08
+
+    struct Snapshot: Sendable {
+        var before: String?
+        var after: String?
+        var appBundleID: String?
+        var appKind: AppKind
+        var screenTerms: [String]
+
+        static func empty(bundleID: String?) -> Snapshot {
+            Snapshot(before: nil, after: nil, appBundleID: bundleID,
+                     appKind: AppKind.from(bundleID: bundleID), screenTerms: [])
         }
     }
 
-    /// The accessibility round trip itself. Synchronous by nature (the API has
-    /// no async form); never call it on the main actor.
-    static func blockingCaptureBeforeCaret() -> String? {
+    /// Captured ONCE at key-down (see AppState.beginDictation) rather than at
+    /// stop time -- by the time recording stops, our own status pill or
+    /// transcript window may have taken focus, and re-reading then would see
+    /// the wrong element (or none).
+    ///
+    /// Runs off the main actor and gives up rather than waiting: this used to
+    /// be a synchronous main-actor call, so a target app that could not answer
+    /// froze the pill, the hotkey tap and the start of the recording itself.
+    /// - Parameter bundleID: the frontmost app at key-down, read on the main
+    ///   actor by the caller (cheap, and right even when AX fails).
+    static func captureSnapshot(bundleID: String?, timeout: TimeInterval = snapshotTimeout) async -> Snapshot {
+        do {
+            return try await withHardTimeout(seconds: timeout) { blockingSnapshot(bundleID: bundleID) }
+        } catch {
+            FileHandle.standardError.write(Data("[ax] focus snapshot did not answer within \(timeout)s; dictating without context\n".utf8))
+            return .empty(bundleID: bundleID)
+        }
+    }
+
+    /// The accessibility round trips themselves. Synchronous by nature (the
+    /// API has no async form); never call it on the main actor.
+    static func blockingSnapshot(bundleID: String?) -> Snapshot {
+        var snapshot = Snapshot.empty(bundleID: bundleID)
         let systemWide = AXUIElementCreateSystemWide()
         _ = AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focusedRef else { return nil }
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return snapshot }
         let element = focusedRef as! AXUIElement
         _ = AXUIElementSetMessagingTimeout(element, messagingTimeout)
 
+        // Never read around the cursor in a password field.
+        if !isSecure(element) {
+            (snapshot.before, snapshot.after) = readAroundCaret(element)
+        }
+        let window = windowStrings(from: element)
+        snapshot.screenTerms = ContextTerms.extract(before: snapshot.before, after: snapshot.after, window: window)
+        return snapshot
+    }
+
+    private static func isSecure(_ element: AXUIElement) -> Bool {
+        var roleRef: CFTypeRef?
+        var subroleRef: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+        _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
+        let secure = kAXSecureTextFieldSubrole as String
+        return (roleRef as? String) == secure || (subroleRef as? String) == secure
+    }
+
+    private static func readAroundCaret(_ element: AXUIElement) -> (String?, String?) {
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeRef else { return nil }
-
+              let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() else { return (nil, nil) }
         var range = CFRange()
-        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.location > 0 else { return nil }
+        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range) else { return (nil, nil) }
 
-        let length = min(range.location, maxContextChars)
-        let start = range.location - length
-        var priorRange = CFRange(location: start, length: length)
-        guard let priorRangeValue = AXValueCreate(.cfRange, &priorRange) else { return nil }
+        var before: String?
+        if range.location > 0 {
+            let length = min(range.location, maxContextChars)
+            before = string(in: element, CFRange(location: range.location - length, length: length))
+        }
 
+        var after: String?
+        let afterStart = range.location + max(0, range.length)
+        var total = CFIndex(-1)
+        var countRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+           let n = countRef as? Int {
+            total = n
+        }
+        let afterLength = total >= 0 ? min(maxAfterChars, max(0, total - afterStart)) : maxAfterChars
+        if afterLength > 0 {
+            after = string(in: element, CFRange(location: afterStart, length: afterLength))
+        }
+        return (before, after)
+    }
+
+    private static func string(in element: AXUIElement, _ range: CFRange) -> String? {
+        var r = range
+        guard let value = AXValueCreate(.cfRange, &r) else { return nil }
         var stringRef: CFTypeRef?
         let err = AXUIElementCopyParameterizedAttributeValue(
-            element, kAXStringForRangeParameterizedAttribute as CFString, priorRangeValue, &stringRef
-        )
-        guard err == .success, let string = stringRef as? String, !string.isEmpty else { return nil }
-        return string
+            element, kAXStringForRangeParameterizedAttribute as CFString, value, &stringRef)
+        guard err == .success, let s = stringRef as? String, !s.isEmpty else { return nil }
+        return s
+    }
+
+    /// Breadth-first over the focused window, reading value, title and
+    /// description only, inside the four hard caps above. Secure text fields
+    /// are skipped outright.
+    static func windowStrings(from element: AXUIElement) -> [String] {
+        let deadline = Date().addingTimeInterval(windowWalkSeconds)
+        var windowRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowRef) == .success,
+              let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else { return [] }
+        let window = windowRef as! AXUIElement
+
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute,
+                          kAXDescriptionAttribute, kAXChildrenAttribute] as CFArray
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var head = 0
+        var visited = 0
+        var kept = 0
+        var strings: [String] = []
+        let secure = kAXSecureTextFieldSubrole as String
+
+        while head < queue.count, visited < windowWalkMaxElements, kept < windowWalkMaxChars, Date() < deadline {
+            let (node, depth) = queue[head]
+            head += 1
+            visited += 1
+            _ = AXUIElementSetMessagingTimeout(node, walkMessagingTimeout)
+            var valuesRef: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node, attributes, AXCopyMultipleAttributeOptions(rawValue: 0), &valuesRef) == .success,
+                  let values = valuesRef as? [AnyObject], values.count == 6 else { continue }
+            let role = values[0] as? String
+            let subrole = values[1] as? String
+            if role == secure || subrole == secure { continue }
+            for v in values[2...4] {
+                guard let s = v as? String else { continue }
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let room = windowWalkMaxChars - kept
+                guard room > 0 else { break }
+                let piece = String(trimmed.prefix(room))
+                strings.append(piece)
+                kept += piece.count
+            }
+            if depth < windowWalkMaxDepth, let children = values[5] as? [AXUIElement] {
+                for child in children where queue.count < windowWalkMaxElements * 2 {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return strings
     }
 }
