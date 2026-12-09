@@ -102,6 +102,10 @@ final class AudioCapture: @unchecked Sendable {
     private var _capturedSeconds: Double = 0
     private var _buffersDelivered = 0
     private var _lastBufferAt: Date?
+    /// When the last buffer that held speech arrived (see
+    /// ReleaseTail.speechRmsThreshold). Read by the stop pipeline to end the
+    /// release tail as soon as the person has stopped talking.
+    private var _lastSpeechAt: Date?
     private var _activeDevice: AudioInputDevice?
     /// How many samples in this capture were not exactly 0.0.
     private var _nonZeroSamples = 0
@@ -119,6 +123,13 @@ final class AudioCapture: @unchecked Sendable {
     /// Total buffers delivered across the current capture (diagnostics + the
     /// `--capture-test` CLI mode).
     var buffersDelivered: Int { locked { _buffersDelivered } }
+
+    /// What the release tail needs, read in one go under the lock: how many
+    /// buffers have arrived, when the last one did, and when the last one
+    /// with speech in it did.
+    var speechLevel: (buffersDelivered: Int, lastBufferAt: Date?, lastSpeechAt: Date?) {
+        locked { (_buffersDelivered, _buffersDelivered > 0 ? _lastBufferAt : nil, _lastSpeechAt) }
+    }
     /// The device the current/last capture actually recorded from (for the
     /// menu status line and the usage log).
     var activeDevice: AudioInputDevice? { locked { _activeDevice } }
@@ -180,6 +191,7 @@ final class AudioCapture: @unchecked Sendable {
             _isReconfiguring = false
             _stallLogged = false
             _nonZeroSamples = 0
+            _lastSpeechAt = nil
             _silentSwitchAttempted = false
             _silentDeviceSwitch = nil
             return _generation
@@ -308,11 +320,18 @@ final class AudioCapture: @unchecked Sendable {
                   let channel = out.floatChannelData?[0] else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
             var nonZero = 0
-            for sample in samples where sample != 0 { nonZero += 1 }
+            var sumSquares: Float = 0
+            for sample in samples {
+                if sample != 0 { nonZero += 1 }
+                sumSquares += sample * sample
+            }
+            let isSpeech = (sumSquares / Float(samples.count)).squareRoot() >= ReleaseTail.speechRmsThreshold
             let switchFrom: Int? = self.locked {
                 self._capturedSeconds += Double(samples.count) / Self.targetSampleRate
                 self._buffersDelivered += 1
-                self._lastBufferAt = Date()
+                let now = Date()
+                self._lastBufferAt = now
+                if isSpeech { self._lastSpeechAt = now }
                 self._nonZeroSamples += nonZero
                 // Not one non-zero sample in a full second of audio: this
                 // device is not recording. Claim the switch here, under the
