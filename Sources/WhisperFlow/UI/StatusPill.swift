@@ -100,7 +100,7 @@ private struct PillContentView: View {
             case .copiedOnly:
                 Image(systemName: "doc.on.clipboard")
                     .foregroundStyle(.secondary)
-                Text("Copied — paste with ⌘V")
+                Text("Copied. Paste with ⌘V")
             case .discarded:
                 Image(systemName: "questionmark.circle")
                     .foregroundStyle(.secondary)

@@ -145,7 +145,7 @@ struct MenuBarContent: View {
 
         Text("Hold Right ⌥: talk while held, stop on release")
             .foregroundStyle(.secondary)
-        Text("⌘ + Right ⌥: hands-free — any key finishes, esc cancels")
+        Text("⌘ + Right ⌥: hands-free. Any key finishes, esc cancels")
             .foregroundStyle(.secondary)
 
         Divider()
