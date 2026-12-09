@@ -18,10 +18,19 @@ import AppKit
 ///   characters, 2 up to 9, 3 beyond, AND it starts with the same letter or
 ///   sounds the same by the simple key below;
 /// - exactly one name is the best match (a tie is left alone);
-/// - the heard word is either not an English word at all, or was capitalised
-///   mid-sentence, which means the recogniser already thought it was a name.
-///   A lowercase ordinary English word is never replaced: "hole" never
-///   becomes "Hall", however many Halls are on screen.
+/// - where the name came from allows it:
+///   - a PERSONAL DICTIONARY name may replace a word that is not English at
+///     all, or one capitalised mid-sentence (the recogniser already thought
+///     it was a name). A lowercase ordinary English word is never replaced:
+///     "hole" never becomes "Hall".
+///   - a SCREEN name may only replace a word the spell checker does not
+///     know. Screens are full of names the speaker did not mean: "Dan" said
+///     on purpose must not become the "Dana" in the sidebar. A name in both
+///     lists counts as a dictionary name.
+///
+/// The spell checker is asked only once a unique best name has been found,
+/// so a dictation with no near miss costs no spelling checks at all (they
+/// run on the main thread).
 ///
 /// It also fixes casing when the heard word IS the name apart from case, the
 /// name has internal capitals or is all capitals ("netsuite" -> "NetSuite"),
@@ -69,6 +78,7 @@ enum NameFixer {
         let key: String
         let phonetic: String
         let isMixedOrAllCaps: Bool
+        let fromScreen: Bool
     }
 
     private struct WordToken {
@@ -84,15 +94,18 @@ enum NameFixer {
     }
 
     /// - Parameters:
-    ///   - terms: personal dictionary first, then names from the screen.
-    ///     Terms longer than two words are ignored here.
+    ///   - dictionaryTerms: the personal dictionary.
+    ///   - screenTerms: names read from around the cursor. Stricter rule
+    ///     (see above). Terms longer than two words are ignored in both.
     ///   - isKnownWord: true for an ordinary English word (lowercase form).
     /// - Returns: the fixed text and how many words were changed.
-    static func apply(_ text: String, terms rawTerms: [String], isKnownWord: (String) -> Bool) -> (text: String, fixes: Int) {
-        guard !text.isEmpty, !rawTerms.isEmpty else { return (text, 0) }
+    static func apply(_ text: String, dictionaryTerms: [String], screenTerms: [String],
+                      isKnownWord: (String) -> Bool) -> (text: String, fixes: Int) {
+        guard !text.isEmpty, !(dictionaryTerms.isEmpty && screenTerms.isEmpty) else { return (text, 0) }
         var seenKeys = Set<String>()
         var terms: [Term] = []
-        for raw in rawTerms {
+        // Dictionary first, so a name in both lists keeps the dictionary rule.
+        for (raw, fromScreen) in dictionaryTerms.map({ ($0, false) }) + screenTerms.map({ ($0, true) }) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let parts = trimmed.split(separator: " ")
             guard !parts.isEmpty, parts.count <= 2 else { continue }
@@ -101,7 +114,8 @@ enum NameFixer {
             let letters = trimmed.filter { $0.isLetter }
             let mixed = letters.dropFirst().contains(where: { $0.isUppercase })
             let allCaps = letters.count >= 2 && letters.allSatisfy { $0.isUppercase }
-            terms.append(Term(text: trimmed, key: k, phonetic: phoneticKey(trimmed), isMixedOrAllCaps: mixed || allCaps))
+            terms.append(Term(text: trimmed, key: k, phonetic: phoneticKey(trimmed),
+                              isMixedOrAllCaps: mixed || allCaps, fromScreen: fromScreen))
         }
         guard !terms.isEmpty else { return (text, 0) }
         let exactTerms = Set(terms.map(\.text))
@@ -150,13 +164,6 @@ enum NameFixer {
     }
 
     private static func bestNearMiss(heard: [WordToken], terms: [Term], isKnownWord: (String) -> Bool) -> String? {
-        // A lowercase ordinary English word is never replaced; a capitalised
-        // one mid-sentence is fair game, because the recogniser already
-        // decided it was a name.
-        for w in heard {
-            let looksLikeName = w.text.first?.isUppercase == true && !w.sentenceInitial
-            if !looksLikeName && isKnownWord(w.text.lowercased()) { return nil }
-        }
         let heardText = heard.map(\.text).joined(separator: " ")
         let heardKey = key(heardText)
         guard heardKey.count >= 2 else { return nil }
@@ -182,7 +189,33 @@ enum NameFixer {
         // Same letters, different spacing or case: only a casing fix, which
         // has its own stricter rule above.
         if best.distance == 0 && heard.count == 1 { return nil }
+        // Only now, with one candidate in hand, ask the spell checker.
+        guard sourceAllows(best.term, heard: heard, isKnownWord: isKnownWord) else { return nil }
         return best.term.text
+    }
+
+    /// The per-source rule (see the type comment).
+    private static func sourceAllows(_ term: Term, heard: [WordToken], isKnownWord: (String) -> Bool) -> Bool {
+        if term.fromScreen {
+            // Every heard word that differs from the name's word must be one
+            // the spell checker does not know. A word that already matches
+            // ("Nathan" in "Nathan Hole") is not being replaced.
+            let termWords = term.text.split(separator: " ").map { $0.lowercased() }
+            for (index, w) in heard.enumerated() {
+                let lower = w.text.lowercased()
+                if heard.count == termWords.count, termWords[index] == lower { continue }
+                if isKnownWord(lower) { return false }
+            }
+            return true
+        }
+        // Dictionary: a lowercase ordinary English word is never replaced; a
+        // capitalised one mid-sentence is fair game, because the recogniser
+        // already decided it was a name.
+        for w in heard {
+            let looksLikeName = w.text.first?.isUppercase == true && !w.sentenceInitial
+            if !looksLikeName && isKnownWord(w.text.lowercased()) { return false }
+        }
+        return true
     }
 
     private static func wordTokens(_ text: String) -> [WordToken] {
@@ -249,8 +282,9 @@ enum NameFixer {
 /// NSSpellChecker is AppKit and belongs on the main thread. The stop pipeline
 /// awaits the clean-up from the main actor, so the main queue is free while
 /// this runs and a hop to it is cheap; on the main thread it is called
-/// directly. Only words that are already a near miss of a known name are ever
-/// checked, so this runs a handful of times per dictation at most.
+/// directly. NameFixer asks only about words that are already the unique near
+/// miss of a known name (and casing candidates), so a typical dictation
+/// makes no calls at all.
 enum SpellCheck {
     static func isKnownWord(_ word: String) -> Bool {
         guard !word.isEmpty else { return true }

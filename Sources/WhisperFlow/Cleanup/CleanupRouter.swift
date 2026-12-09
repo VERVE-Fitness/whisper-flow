@@ -61,9 +61,20 @@ struct CleanupRouter: Sendable {
 
     /// Get the model ready for a clean-up that is probably coming (see
     /// CleanupBackend.prepare). Fire and forget from the caller's side.
-    func prepare(vocabulary: CleanupVocabulary? = nil) async {
+    /// The dictionary must be the one `clean` will pass for the same mode,
+    /// or the prepared session's key will not match and it is thrown away.
+    func prepare(mode: CleanupMode = .alwaysModel, vocabulary: CleanupVocabulary? = nil) async {
         let backend = await resolveBackend()
-        await backend.prepare(dictionary: (vocabulary ?? .current).dictionary)
+        await backend.prepare(dictionary: Self.modelDictionary(mode: mode, vocabulary: vocabulary ?? .current))
+    }
+
+    /// What the model is given as a dictionary. In Fast mode: nothing. Names
+    /// are fixed by NameFixer in finalize on every path, and a list of names
+    /// in the prompt is what made the model write "VERVE Tori" for
+    /// "Giusepe" (cleanup bench, 9 Dec 2026). Always-use-the-model keeps the
+    /// behaviour from before December 2026.
+    static func modelDictionary(mode: CleanupMode, vocabulary: CleanupVocabulary) -> [String] {
+        mode == .fast ? [] : vocabulary.dictionary
     }
 
     /// - Parameters:
@@ -94,8 +105,7 @@ struct CleanupRouter: Sendable {
         // phrase the speaker never said. The same lesson is why names read
         // off the screen go to the deterministic name fixer only.
         let raw = PhraseMatcher.applyLogging(rawInput, phrases: phrases)
-        let dictionary = vocab.dictionary
-        let nameTerms = dictionary + screenTerms
+        let dictionary = Self.modelDictionary(mode: mode, vocabulary: vocab)
 
         func elapsedMs() -> Int { Int(Date().timeIntervalSince(start) * 1000) }
         // Deterministic dictionary corrections, names, self-correction
@@ -108,7 +118,7 @@ struct CleanupRouter: Sendable {
         // LLM-based correction handling never ran -- raw text went straight
         // through, cue and all.
         func finalize(_ text: String, backendName: String, fellBackToRaw: Bool, path: String) -> CleanupResult {
-            let done = Self.finalize(text, vocabulary: vocab, nameTerms: nameTerms, isKnownWord: isKnownWord)
+            let done = Self.finalize(text, vocabulary: vocab, screenTerms: screenTerms, isKnownWord: isKnownWord)
             return CleanupResult(text: done.text, backendName: backendName, fellBackToRaw: fellBackToRaw,
                                  durationMs: elapsedMs(), path: path, namesFixed: done.namesFixed)
         }
@@ -141,13 +151,14 @@ struct CleanupRouter: Sendable {
     }
 
     /// The shared tail of both paths. Pure given its inputs.
-    static func finalize(_ text: String, vocabulary: CleanupVocabulary, nameTerms: [String],
+    static func finalize(_ text: String, vocabulary: CleanupVocabulary, screenTerms: [String],
                          isKnownWord: (String) -> Bool) -> (text: String, namesFixed: Int) {
         let corrected = applyCorrections(vocabulary.corrections, to: text)
         // Names after the corrections map (an explicit correction always
         // wins) and before the phrase pass (a phrase is a stronger, team-wide
         // statement than a near miss).
-        let named = NameFixer.apply(corrected, terms: nameTerms, isKnownWord: isKnownWord)
+        let named = NameFixer.apply(corrected, dictionaryTerms: vocabulary.dictionary, screenTerms: screenTerms,
+                                    isKnownWord: isKnownWord)
         // Phrases run here, next to the corrections map, for the same
         // reason: every path reaches finalize, including passthrough and
         // every guard-rail fallback, so "Tori" comes out right whether or

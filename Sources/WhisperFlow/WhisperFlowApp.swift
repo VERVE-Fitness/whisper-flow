@@ -34,7 +34,7 @@ enum WhisperFlowMain {
             if let i = args.firstIndex(of: "--terms"), i + 1 < args.count {
                 terms = args[i + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             }
-            exit(CleanupBench.run(path: args[idx + 1], screenTerms: terms))
+            exit(CleanupBench.run(path: args[idx + 1], screenTerms: terms, showRaw: args.contains("--raw")))
         }
         if args.contains("--list-input-devices") {
             exit(runCLIListInputDevices())

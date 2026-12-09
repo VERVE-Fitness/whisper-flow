@@ -139,7 +139,7 @@ final class RuleCleanupTests: XCTestCase {
         let vocab = CleanupVocabulary(dictionary: ["NetSuite"], corrections: ["tory": "Tori"], phrases: [])
         let out = CleanupRouter.finalize(
             RuleCleanup.apply("Um, put the tory rack in Netsuit for two hundred and forty dollars."),
-            vocabulary: vocab, nameTerms: vocab.dictionary, isKnownWord: { ["put", "the", "rack", "in", "for"].contains($0) })
+            vocabulary: vocab, screenTerms: [], isKnownWord: { ["put", "the", "rack", "in", "for"].contains($0) })
         XCTAssertEqual(out.text, "Put the Tori rack in NetSuite for 240 dollars.")
         XCTAssertEqual(out.namesFixed, 1)
     }
@@ -190,7 +190,63 @@ final class NameFixerTests: XCTestCase {
                                         "verve", "and", "about", "order", "today", "said", "ok"]
     private func known(_ w: String) -> Bool { english.contains(w) }
     private func fix(_ text: String, _ terms: [String]) -> (text: String, fixes: Int) {
-        NameFixer.apply(text, terms: terms, isKnownWord: known)
+        NameFixer.apply(text, dictionaryTerms: terms, screenTerms: [], isKnownWord: known)
+    }
+
+    // MARK: where a name came from
+
+    private let names: Set<String> = ["dan", "mark", "jon", "the", "to", "met", "with", "send", "quote", "today", "and"]
+    private func knowsNames(_ w: String) -> Bool { names.contains(w) }
+
+    func testAScreenNameNeverReplacesARealWord() {
+        let r = NameFixer.apply("I met with Dan today.", dictionaryTerms: [], screenTerms: ["Dana"], isKnownWord: knowsNames)
+        XCTAssertEqual(r.text, "I met with Dan today.")
+        XCTAssertEqual(r.fixes, 0)
+    }
+
+    func testAScreenNameFixesAWordTheSpellCheckerDoesNotKnow() {
+        let r = NameFixer.apply("Send the quote to Giusepe today.", dictionaryTerms: [], screenTerms: ["Giuseppe"],
+                                isKnownWord: knowsNames)
+        XCTAssertEqual(r.text, "Send the quote to Giuseppe today.")
+    }
+
+    func testADictionaryNameStillFixesACapitalisedWordMidSentence() {
+        let r = NameFixer.apply("I met with Mark today.", dictionaryTerms: ["Marc"], screenTerms: [], isKnownWord: knowsNames)
+        XCTAssertEqual(r.text, "I met with Marc today.")
+    }
+
+    func testANameInBothListsCountsAsDictionary() {
+        let r = NameFixer.apply("I met with Mark today.", dictionaryTerms: ["Marc"], screenTerms: ["Marc"],
+                                isKnownWord: knowsNames)
+        XCTAssertEqual(r.text, "I met with Marc today.")
+        let r2 = NameFixer.apply("I met with Mark today.", dictionaryTerms: [], screenTerms: ["Marc"], isKnownWord: knowsNames)
+        XCTAssertEqual(r2.text, "I met with Mark today.")
+    }
+
+    func testPairsFollowTheSameRulePerSource() {
+        // Screen: "Hole" is a real word, so "Nathan Hole" stays.
+        let known: (String) -> Bool = { ["hole", "met", "with", "today", "nathan"].contains($0) }
+        XCTAssertEqual(NameFixer.apply("I met with Nathan Hole today.", dictionaryTerms: [], screenTerms: ["Nathan Hall"],
+                                       isKnownWord: known).text, "I met with Nathan Hole today.")
+        // Dictionary: both words capitalised mid-sentence, so it is fixed.
+        XCTAssertEqual(NameFixer.apply("I met with Nathan Hole today.", dictionaryTerms: ["Nathan Hall"], screenTerms: [],
+                                       isKnownWord: known).text, "I met with Nathan Hall today.")
+        // Screen: the changed word is not English, so it is fixed.
+        XCTAssertEqual(NameFixer.apply("I met with Nathan Hawl today.", dictionaryTerms: [], screenTerms: ["Nathan Hall"],
+                                       isKnownWord: known).text, "I met with Nathan Hall today.")
+    }
+
+    func testNoNearMissMeansNoSpellChecks() {
+        var calls = 0
+        let counting: (String) -> Bool = { _ in calls += 1; return true }
+        let sentence = "we need to confirm the install date with the customer before we book the freight "
+            + "send the invoice so the team can plan the week ahead and make sure every piece of equipment arrives "
+            + "on time for the opening day"
+        XCTAssertEqual(sentence.split(separator: " ").count, 40)
+        let r = NameFixer.apply(sentence, dictionaryTerms: ["Giuseppe", "NetSuite", "Kasey"],
+                                screenTerms: ["Jacinta", "Clayton", "HubSpot"], isKnownWord: counting)
+        XCTAssertEqual(r.fixes, 0)
+        XCTAssertEqual(calls, 0)
     }
 
     func testANonWordNearMissBecomesTheName() {
@@ -327,6 +383,42 @@ final class AppKindTests: XCTestCase {
         XCTAssertEqual(AppKind.from(bundleID: "com.apple.Notes"), .document)
         XCTAssertEqual(AppKind.from(bundleID: "com.example.unknown"), .other)
         XCTAssertEqual(AppKind.from(bundleID: nil), .other)
+    }
+}
+
+final class FastModeModelTests: XCTestCase {
+    func testFastModeGivesTheModelNoDictionaryAndAlwaysKeepsIt() {
+        let vocab = CleanupVocabulary(dictionary: ["Tori", "Giuseppe"], corrections: [:], phrases: [])
+        XCTAssertEqual(CleanupRouter.modelDictionary(mode: .fast, vocabulary: vocab), [])
+        XCTAssertEqual(CleanupRouter.modelDictionary(mode: .alwaysModel, vocabulary: vocab), ["Tori", "Giuseppe"])
+        // prepare and clean use the same function, so in Fast mode the
+        // prepared session's key is the key clean looks for.
+        XCTAssertEqual(FoundationModelsCleanup.dictionaryKey(CleanupRouter.modelDictionary(mode: .fast, vocabulary: vocab)),
+                       FoundationModelsCleanup.dictionaryKey([]))
+    }
+
+    func testWithoutTheDictionaryAnInventedNameEarnsNoAllowance() {
+        // The same answer passes when the dictionary is given (the old
+        // allowance for a dictionary correction) and fails without it.
+        let raw = "please send the quote to giusepe before lunch"
+        let cleaned = "Please send the quote to VERVE Tori Functional Trainer before lunch."
+        let dictionary = ["VERVE", "Tori", "Functional", "Trainer"]
+        XCTAssertNil(CleanupRouter.guardRailFailure(raw: raw, cleaned: cleaned, dictionary: dictionary,
+                                                     phrases: [], backendName: "t"))
+        XCTAssertNotNil(CleanupRouter.guardRailFailure(raw: raw, cleaned: cleaned, dictionary: [],
+                                                        phrases: [], backendName: "t"))
+    }
+}
+
+final class FocusWalkBudgetTests: XCTestCase {
+    func testTheWalkGetsOnlyWhatIsLeft() {
+        XCTAssertEqual(FocusContext.walkAllowance(elapsed: 0), 0.25)
+        XCTAssertEqual(FocusContext.walkAllowance(elapsed: 0.3)!, 0.2, accuracy: 1e-9)
+        XCTAssertEqual(FocusContext.walkAllowance(elapsed: 0.44)!, 0.06, accuracy: 1e-9)
+        XCTAssertNil(FocusContext.walkAllowance(elapsed: 0.46))
+        XCTAssertNil(FocusContext.walkAllowance(elapsed: 0.7))
+        // Worst case stays inside the hard cap: budget plus one slow element.
+        XCTAssertLessThan(FocusContext.walkBudgetSeconds + 0.08, FocusContext.snapshotTimeout)
     }
 }
 

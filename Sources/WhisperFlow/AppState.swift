@@ -653,7 +653,9 @@ final class AppState: ObservableObject {
         guard CleanupPlan.decide(normalized).needsModel else { return }
         preparedThisRecording = true
         let router = self.router
-        Task.detached(priority: .userInitiated) { await router.prepare() }
+        // Same mode as the clean-up that follows, so the prepared session's
+        // dictionary key matches (Fast gives the model no dictionary).
+        Task.detached(priority: .userInitiated) { await router.prepare(mode: .fast) }
     }
 
     /// Waits out the release tail (see ReleaseTail) and returns how long it
