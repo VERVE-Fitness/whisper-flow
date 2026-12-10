@@ -15,8 +15,9 @@ private let hkLog = Logger(subsystem: "com.niallwogan.whisperflow", category: "h
 ///   finishes it, Escape discards it. ⌘ can also join mid-dictation.
 ///
 /// A press only counts when the key is pressed alone. If any other key goes
-/// down while it is held, the dictation is dropped without a trace and that
-/// key passes through untouched (NSEvent monitors only watch; the event tap
+/// down within 1 s of it (a shortcut), the dictation is dropped without a
+/// trace; later stray keys are ignored. Either way the key passes through
+/// untouched (NSEvent monitors only watch; the event tap
 /// exists only for the hands-free chord). Escape cancels in every style.
 ///
 /// The key is identified by key code AND its side-specific modifier bit, so
@@ -166,7 +167,7 @@ final class HotkeyManager {
     private func handleKeyDown(_ event: NSEvent) {
         guard event.timestamp != lastHandledKeyTimestamp else { return }
         lastHandledKeyTimestamp = event.timestamp
-        perform(machine.otherKeyDown(isEscape: Int64(event.keyCode) == Self.escapeKeyCode))
+        perform(machine.otherKeyDown(at: event.timestamp, isEscape: Int64(event.keyCode) == Self.escapeKeyCode))
     }
 
     // MARK: - Actions out

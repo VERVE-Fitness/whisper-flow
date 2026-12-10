@@ -59,7 +59,7 @@ Whisper Flow is a menu-bar accessory app (`LSUIElement`) — it never shows a Do
 
 - **GUI:** `open WhisperFlow.app`. Use the menu to check status, pick a microphone, open the transcript window, grant Accessibility, copy diagnostics, or quit.
 - **Dictation, three ways:**
-  - **Push-to-talk:** hold the dictation key (**Right Option** unless you change it in Settings > Dictation), speak, release to stop. The other Option key is untouched, still safe for special characters. Pressed together with any other key, it does not count.
+  - **Push-to-talk:** hold the dictation key (**Right Option** unless you change it in Settings > Dictation), speak, release to stop. The other Option key is untouched, still safe for special characters. Pressed with another key within a second (a shortcut), it does not count; a stray key later on is ignored.
   - **Toggle or Both:** Settings > Dictation > Press style. Toggle: press once to start, again to finish. Both: a press under 400 ms toggles, a longer one is hold to talk. Escape cancels in every style.
   - **Hands-free:** **⌘ + the dictation key** to start (Hold and Both, Right Option only); any key finishes, esc cancels. With any other key, hands free is the Toggle or Both style: ⌘ plus Left Option, Right Control or Fn is an everyday shortcut and is left alone.
   - **Window button:** open the transcript window from the menu and use Record/Stop — text stays in the window instead of being inserted.

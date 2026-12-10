@@ -27,22 +27,53 @@ final class PressMachineTests: XCTestCase {
     func testAnotherKeyWhileHeldCancelsAndTheReleaseDoesNothing() {
         var m = PressMachine(key: .leftOption, style: .hold)
         _ = m.keyDown(at: 0, commandHeld: false)
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [.cancel])   // Option+e for é
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: false), [.cancel])   // Option+e for é
         XCTAssertEqual(m.debounceFired(), [])
         XCTAssertEqual(m.keyUp(at: 0.5), [])
         XCTAssertTrue(m.isIdle)
 
         _ = m.keyDown(at: 1, commandHeld: false)
         _ = m.debounceFired()
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [.cancel], "also after the pill is up")
+        XCTAssertEqual(m.otherKeyDown(at: 1.3, isEscape: false), [.cancel], "also after the pill is up")
         XCTAssertEqual(m.keyUp(at: 3), [])
+    }
+
+    func testStrayKeyAfterOneSecondDoesNotDestroyTheDictation() {
+        for style in [PressStyle.hold, .both] {
+            var m = PressMachine(style: style)
+            _ = m.keyDown(at: 10, commandHeld: false)
+            _ = m.debounceFired()
+            XCTAssertEqual(m.otherKeyDown(at: 11.0, isEscape: false), [], "\(style): at 1.0 s it is a stray key")
+            XCTAssertEqual(m.otherKeyDown(at: 15, isEscape: false), [])
+            XCTAssertEqual(m.keyUp(at: 16), [.finish], "\(style): the dictation carries on")
+
+            var n = PressMachine(style: style)
+            _ = n.keyDown(at: 10, commandHeld: false)
+            _ = n.debounceFired()
+            XCTAssertEqual(n.otherKeyDown(at: 10.99, isEscape: false), [.cancel], "\(style): inside the window it is a shortcut")
+            XCTAssertEqual(n.keyUp(at: 12), [])
+
+            var e = PressMachine(style: style)
+            _ = e.keyDown(at: 10, commandHeld: false)
+            _ = e.debounceFired()
+            XCTAssertEqual(e.otherKeyDown(at: 40, isEscape: true), [.cancel], "\(style): escape cancels at any time")
+        }
+        XCTAssertEqual(PressMachine.interruptWindow, 1.0)
+        XCTAssertTrue(PressMachine.isShortcut(keyDownAt: 0, otherKeyAt: 0.999))
+        XCTAssertFalse(PressMachine.isShortcut(keyDownAt: 0, otherKeyAt: 1.0))
+    }
+
+    func testToggleFirstPressCancelsWhateverTheTime() {
+        var m = PressMachine(style: .toggle)
+        _ = m.keyDown(at: 0, commandHeld: false)
+        XCTAssertEqual(m.otherKeyDown(at: 5, isEscape: false), [.cancel])
     }
 
     func testEscapeCancelsAHold() {
         var m = PressMachine(style: .hold)
         _ = m.keyDown(at: 0, commandHeld: false)
         _ = m.debounceFired()
-        XCTAssertEqual(m.otherKeyDown(isEscape: true), [.cancel])
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: true), [.cancel])
     }
 
     func testCommandChordIsHandsFree() {
@@ -50,7 +81,7 @@ final class PressMachineTests: XCTestCase {
         XCTAssertEqual(m.keyDown(at: 0, commandHeld: true), [.press, .start, .enterHandsFree])
         XCTAssertEqual(m.ending, .anyKey)
         XCTAssertEqual(m.keyUp(at: 1), [], "hands-free keeps going after release")
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [], "the event tap ends hands-free, not the monitor")
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: false), [], "the event tap ends hands-free, not the monitor")
         m.handsFreeEnded()
         XCTAssertTrue(m.isIdle)
     }
@@ -93,7 +124,7 @@ final class PressMachineTests: XCTestCase {
         XCTAssertEqual(m.keyDown(at: 0, commandHeld: false), [.press])
         XCTAssertEqual(m.keyUp(at: 0.05), [.start], "even a quick tap counts in Toggle")
         XCTAssertEqual(m.ending, .pressAgain(keyName: "Fn"))
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [], "typing does not end a toggle")
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: false), [], "typing does not end a toggle")
         XCTAssertEqual(m.keyDown(at: 5, commandHeld: false), [])
         XCTAssertEqual(m.keyUp(at: 5.1), [.finish])
         XCTAssertTrue(m.isIdle)
@@ -102,7 +133,7 @@ final class PressMachineTests: XCTestCase {
     func testToggleInterruptedFirstPressIsDropped() {
         var m = PressMachine(style: .toggle)
         _ = m.keyDown(at: 0, commandHeld: false)
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [.cancel])
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: false), [.cancel])
         XCTAssertEqual(m.keyUp(at: 0.2), [])
         XCTAssertTrue(m.isIdle)
     }
@@ -112,7 +143,7 @@ final class PressMachineTests: XCTestCase {
         _ = m.keyDown(at: 0, commandHeld: false)
         _ = m.keyUp(at: 0.1)
         _ = m.keyDown(at: 3, commandHeld: false)
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [])
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: false), [])
         XCTAssertEqual(m.keyUp(at: 3.2), [], "a shortcut does not finish the dictation")
         XCTAssertEqual(m.keyDown(at: 4, commandHeld: false), [])
         XCTAssertEqual(m.keyUp(at: 4.1), [.finish])
@@ -122,7 +153,7 @@ final class PressMachineTests: XCTestCase {
         var m = PressMachine(style: .toggle)
         _ = m.keyDown(at: 0, commandHeld: false)
         _ = m.keyUp(at: 0.1)
-        XCTAssertEqual(m.otherKeyDown(isEscape: true), [.cancel])
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: true), [.cancel])
         XCTAssertTrue(m.isIdle)
     }
 
@@ -161,7 +192,7 @@ final class PressMachineTests: XCTestCase {
     func testBothInterruptedPressIsDropped() {
         var m = PressMachine(style: .both)
         _ = m.keyDown(at: 0, commandHeld: false)
-        XCTAssertEqual(m.otherKeyDown(isEscape: false), [.cancel])
+        XCTAssertEqual(m.otherKeyDown(at: 0.3, isEscape: false), [.cancel])
         XCTAssertEqual(m.keyUp(at: 0.1), [])
         XCTAssertTrue(m.isIdle)
     }

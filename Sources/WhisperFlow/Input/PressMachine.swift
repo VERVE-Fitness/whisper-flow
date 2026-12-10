@@ -110,6 +110,10 @@ struct PressMachine {
     static let debounce: TimeInterval = 0.150
     /// In Both, a press shorter than this toggles.
     static let toggleThreshold: TimeInterval = 0.400
+    /// Another key this soon after the dictation key goes down means a
+    /// shortcut, and the dictation is dropped. After it, stray keys are
+    /// ignored and the dictation carries on.
+    static let interruptWindow: TimeInterval = 1.0
 
     enum Action: Equatable {
         /// Start the microphone (key down; nothing shown yet).
@@ -233,13 +237,27 @@ struct PressMachine {
         }
     }
 
+    /// True when another key at `time` means the dictation key was part of
+    /// a shortcut: it came within `interruptWindow` of the key going down.
+    static func isShortcut(keyDownAt: TimeInterval, otherKeyAt: TimeInterval) -> Bool {
+        otherKeyAt - keyDownAt < interruptWindow
+    }
+
     /// Any other key went down (an NSEvent keyDown monitor, so it is seen,
-    /// never swallowed or changed).
-    mutating func otherKeyDown(isEscape: Bool) -> [Action] {
+    /// never swallowed or changed). `time` is the event's timestamp, the
+    /// same clock as `keyDown(at:)`.
+    mutating func otherKeyDown(at time: TimeInterval, isEscape: Bool) -> [Action] {
         switch state {
-        case .pending, .holding, .arming:
-            // The dictation key was a modifier in a shortcut, or the person
-            // started typing: not a dictation.
+        case .pending(let downAt), .holding(let downAt):
+            // Soon after the key went down: it was a modifier in a shortcut,
+            // not a dictation. Later, the person has been talking for a
+            // while; a stray key must not throw that away. Escape always
+            // cancels.
+            guard isEscape || Self.isShortcut(keyDownAt: downAt, otherKeyAt: time) else { return [] }
+            state = .ignoringUntilUp
+            return [.cancel]
+        case .arming:
+            // Toggle's first press is still down and nothing is confirmed.
             state = .ignoringUntilUp
             return [.cancel]
         case .latched:
@@ -304,7 +322,7 @@ enum KeyHelp {
         } else if style == .hold {
             out.append(("Hands free", "With \(name), hands free is the Toggle or Both style. Command and \(name) is left for your own shortcuts."))
         }
-        out.append(("Pressed with another key", "Doesn't count. \(name) used in a shortcut is left alone and nothing is recorded."))
+        out.append(("Pressed with another key", "If another key goes down within a second of \(name), it is a shortcut: it works as normal and nothing is recorded. After that, a stray key is ignored and the dictation carries on."))
         return out
     }
 }
