@@ -10,7 +10,7 @@ private let hkLog = Logger(subsystem: "com.niallwogan.whisperflow", category: "h
 ///   is released.
 /// - **Toggle**: press once to start, press again to finish.
 /// - **Both**: a press under 400 ms toggles, a longer one is hold to talk.
-/// - **Hands-free chord** (Hold and Both, every key but Right Command):
+/// - **Hands-free chord** (Hold and Both, Right Option only):
 ///   ⌘ + the key keeps listening after both are let go; any later key press
 ///   finishes it, Escape discards it. ⌘ can also join mid-dictation.
 ///

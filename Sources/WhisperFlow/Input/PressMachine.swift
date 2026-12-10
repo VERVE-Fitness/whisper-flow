@@ -52,9 +52,12 @@ enum DictationKey: String, CaseIterable, Identifiable {
         }
     }
 
-    /// ⌘ plus the key starts a hands-free dictation. Not for Right Command:
-    /// it is ⌘ itself, so hands-free there is the Toggle style.
-    var allowsCommandChord: Bool { self != .rightCommand }
+    /// ⌘ plus the key starts a hands-free dictation: Right Option only.
+    /// With the others ⌘ + key + letter is an everyday shortcut (⌘⌥Esc,
+    /// ⌘⌥V in Finder, ⌘⌥I for dev tools), and the hands-free event tap would
+    /// swallow the letter. Right Command is ⌘ itself. For every other key,
+    /// hands free is the Toggle or Both style.
+    var allowsCommandChord: Bool { self == .rightOption }
 }
 
 /// How the key behaves. Stored in UserDefaults `pressStyle`.
@@ -298,8 +301,8 @@ enum KeyHelp {
         }
         if key.allowsCommandChord && style != .toggle {
             out.append(("Command and \(name)", "Hands free. Any key finishes it, escape throws it away."))
-        } else if key == .rightCommand {
-            out.append(("Hands free", "Right Command is Command itself, so there is no Command chord. Choose Toggle or Both for hands free."))
+        } else if style == .hold {
+            out.append(("Hands free", "With \(name), hands free is the Toggle or Both style. Command and \(name) is left for your own shortcuts."))
         }
         out.append(("Pressed with another key", "Doesn't count. \(name) used in a shortcut is left alone and nothing is recorded."))
         return out

@@ -65,6 +65,20 @@ final class PressMachineTests: XCTestCase {
         XCTAssertEqual(n.commandJoined(), [.enterHandsFree, .endingChanged])
     }
 
+    func testOnlyRightOptionHasTheCommandChord() {
+        XCTAssertTrue(DictationKey.rightOption.allowsCommandChord)
+        for key in DictationKey.allCases where key != .rightOption {
+            XCTAssertFalse(key.allowsCommandChord)
+            for style in PressStyle.allCases {
+                var m = PressMachine(key: key, style: style)
+                XCTAssertFalse(m.keyDown(at: 0, commandHeld: true).contains(.enterHandsFree), "\(key) \(style)")
+                XCTAssertFalse(m.commandJoined().contains(.enterHandsFree), "\(key) \(style)")
+                _ = m.debounceFired()
+                XCTAssertFalse(m.commandJoined().contains(.enterHandsFree), "\(key) \(style)")
+            }
+        }
+    }
+
     func testRightCommandHasNoChord() {
         var m = PressMachine(key: .rightCommand, style: .hold)
         XCTAssertFalse(DictationKey.rightCommand.allowsCommandChord)
@@ -203,11 +217,15 @@ final class DictationKeyTests: XCTestCase {
                 }
             }
         }
-        let rc = KeyHelp.lines(key: .rightCommand, style: .hold).map(\.title)
-        XCTAssertFalse(rc.contains { $0.hasPrefix("Command and") })
-        XCTAssertTrue(KeyHelp.lines(key: .rightCommand, style: .hold).contains { $0.detail.contains("Toggle") })
-        XCTAssertTrue(KeyHelp.lines(key: .fn, style: .hold).contains { $0.title == "Command and Fn" })
-        XCTAssertFalse(KeyHelp.lines(key: .fn, style: .toggle).contains { $0.title.hasPrefix("Command and") })
+        XCTAssertTrue(KeyHelp.lines(key: .rightOption, style: .hold).contains { $0.title == "Command and Right Option" })
+        XCTAssertTrue(KeyHelp.lines(key: .rightOption, style: .both).contains { $0.title == "Command and Right Option" })
+        for key in DictationKey.allCases where key != .rightOption {
+            for style in PressStyle.allCases {
+                XCTAssertFalse(KeyHelp.lines(key: key, style: style).contains { $0.title.hasPrefix("Command and") },
+                               "\(key) \(style) must not offer the Command chord")
+            }
+            XCTAssertTrue(KeyHelp.lines(key: key, style: .hold).contains { $0.detail.contains("Toggle or Both") })
+        }
     }
 
     func testUsageEntryWritesKeyAndStyle() throws {
