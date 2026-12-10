@@ -23,15 +23,24 @@ enum TextInserter {
     /// off the main actor instead of stalling on an unresponsive app.
     /// Deliberately @MainActor: everything else here (the pasteboard, the
     /// frontmost app, the synthetic Cmd+V) stays exactly where it was.
+    /// `prefetchedCaret` is the character-before-caret read, started when
+    /// the key was released so it ran alongside the decode; nil reads it now.
     @MainActor
-    static func insert(_ text: String, accessibilityTrusted: Bool) async -> Outcome {
+    static func insert(_ text: String, accessibilityTrusted: Bool,
+                       prefetchedCaret: Task<String?, Never>? = nil) async -> Outcome {
         guard accessibilityTrusted else {
             copyToPasteboard(text)
             return .copiedOnly
         }
 
         let currentApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let toInsert = await withLeadingSpaceIfNeeded(text, currentApp: currentApp)
+        let caret: String?
+        if let prefetchedCaret {
+            caret = await prefetchedCaret.value
+        } else {
+            caret = await characterBeforeCaret()
+        }
+        let toInsert = withLeadingSpace(text, priorCharacter: caret, currentApp: currentApp)
 
         let pasteboard = NSPasteboard.general
         let previous = pasteboard.string(forType: .string)
@@ -101,6 +110,12 @@ enum TextInserter {
     /// them: "First sentence.Second sentence."
     @MainActor
     static func withLeadingSpaceIfNeeded(_ text: String, currentApp: String?) async -> String {
+        withLeadingSpace(text, priorCharacter: await characterBeforeCaret(), currentApp: currentApp)
+    }
+
+    /// The same decision with the caret read already done.
+    @MainActor
+    static func withLeadingSpace(_ text: String, priorCharacter: String?, currentApp: String?) -> String {
         guard let first = text.first, !first.isWhitespace else { return text }
         // Punctuation that should never be preceded by a space anyway.
         let noSpaceBefore: Set<Character> = [".", ",", ";", ":", "!", "?", ")", "]", "}", "\u{2019}", "\u{201D}"]
@@ -108,7 +123,7 @@ enum TextInserter {
 
         // The reliable path: Accessibility gave us the actual character.
         // Trust it completely, in either direction.
-        if let priorChar = await characterBeforeCaret()?.first {
+        if let priorChar = priorCharacter?.first {
             if priorChar.isWhitespace || priorChar.isNewline { return text }
             // Don't add a space right after an opening bracket/quote.
             let noSpaceAfter: Set<Character> = ["(", "[", "{", "\u{201C}", "\u{2018}", "'", "\""]
@@ -150,6 +165,11 @@ enum TextInserter {
     /// off the main actor. A timeout returns nil, which is already the
     /// "can't tell" path -- so an unresponsive app falls through to the
     /// insertion-history heuristic below instead of freezing the insert.
+    /// The bounded caret read, for callers that start it early.
+    static func characterBeforeCaretBounded() async -> String? {
+        await characterBeforeCaret()
+    }
+
     private static func characterBeforeCaret(timeout: TimeInterval = FocusContext.overallTimeout) async -> String? {
         do {
             return try await withHardTimeout(seconds: timeout) { blockingCharacterBeforeCaret() }

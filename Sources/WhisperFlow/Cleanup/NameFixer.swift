@@ -285,11 +285,36 @@ enum NameFixer {
 /// directly. NameFixer asks only about words that are already the unique near
 /// miss of a known name (and casing candidates), so a typical dictation
 /// makes no calls at all.
+///
+/// The hop to the main thread is bounded (December 2026): if the main thread
+/// has not answered within `mainHopTimeout`, the word counts as known, so no
+/// screen term replaces it, and the clean-up carries on. Before, it was a
+/// `DispatchQueue.main.sync` with no limit, so a busy main thread held up the
+/// whole dictation.
 enum SpellCheck {
+    static let mainHopTimeout: TimeInterval = 0.150
+
     static func isKnownWord(_ word: String) -> Bool {
         guard !word.isEmpty else { return true }
         if Thread.isMainThread { return checkOnMain(word) }
-        return DispatchQueue.main.sync { checkOnMain(word) }
+        return bounded(on: .main, timeout: mainHopTimeout, fallback: true) { checkOnMain(word) }
+    }
+
+    /// Runs `body` on `queue` and waits at most `timeout` for it; past that,
+    /// returns `fallback` and leaves `body` to finish on its own.
+    static func bounded<T>(on queue: DispatchQueue, timeout: TimeInterval, fallback: T,
+                           _ body: @escaping () -> T) -> T {
+        let done = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var answer: T?
+        queue.async {
+            let value = body()
+            lock.lock(); answer = value; lock.unlock()
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + timeout) == .success else { return fallback }
+        lock.lock(); defer { lock.unlock() }
+        return answer ?? fallback
     }
 
     private static func checkOnMain(_ word: String) -> Bool {

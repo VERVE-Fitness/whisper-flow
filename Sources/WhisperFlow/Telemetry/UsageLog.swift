@@ -58,6 +58,8 @@ enum UsageLog {
         let caret_fit: String?
         /// Key-down to the first buffer of audio, in ms.
         let start_ms: Int?
+        /// The final pass alone (one batch decode of the whole clip), in ms.
+        let decode_ms: Int?
     }
 
     /// The December 2026 additions, grouped so call sites can fill in what
@@ -72,6 +74,7 @@ enum UsageLog {
         var namesFixed: Int?
         var caretFit: String?
         var startMs: Int?
+        var decodeMs: Int?
     }
 
     static var logURL: URL {
@@ -145,7 +148,7 @@ enum UsageLog {
                           total_ms: extras.totalMs, tail_ms: extras.tailMs, cleanup_path: extras.cleanupPath,
                           app: extras.app, app_kind: extras.appKind, context_terms: extras.contextTerms,
                           names_fixed: extras.namesFixed, caret_fit: extras.caretFit,
-                          start_ms: extras.startMs)
+                          start_ms: extras.startMs, decode_ms: extras.decodeMs)
         return entry
     }
 

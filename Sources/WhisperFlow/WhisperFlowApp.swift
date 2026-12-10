@@ -37,6 +37,17 @@ enum WhisperFlowMain {
             }
             exit(CleanupBench.run(path: args[idx + 1], screenTerms: terms, showRaw: args.contains("--raw")))
         }
+        if let idx = args.firstIndex(of: "--dictation-bench") {
+            guard idx + 1 < args.count else {
+                FileHandle.standardError.write(Data("error: --dictation-bench requires a path to a WAV file\n".utf8))
+                exit(2)
+            }
+            var runs = 5
+            if let i = args.firstIndex(of: "--runs"), i + 1 < args.count, let n = Int(args[i + 1]), n > 0 {
+                runs = n
+            }
+            exit(DictationBench.run(path: args[idx + 1], runs: runs, old: args.contains("--old")))
+        }
         if args.contains("--list-input-devices") {
             exit(runCLIListInputDevices())
         }
