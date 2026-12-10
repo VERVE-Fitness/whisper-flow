@@ -84,15 +84,6 @@ enum AXRead {
         return string
     }
 
-    /// True when `pid` is frontmost and, if an element is given, it is the
-    /// focused one.
-    static func isFocused(pid: pid_t, element: AXUIElement?, frontmostPid: pid_t?) -> Bool {
-        guard frontmostPid == pid else { return false }
-        guard let element else { return true }
-        guard let current = focusedElement() else { return false }
-        return CFEqual(current, element)
-    }
-
     /// One attempt to put focus back: bring the app forward, raise the
     /// element's window, focus the element.
     static func restoreFocus(pid: pid_t, element: AXUIElement?) {
@@ -113,18 +104,22 @@ enum AXRead {
     }
 }
 
-/// Getting focus back to the frozen target before the paste. Pure driver so
-/// the order and the limits are testable: up to 3 tries 25 ms apart, then
-/// activating the app as a last resort.
+/// Getting the frozen target app back before the paste. Pure driver so the
+/// order and the limits are testable.
+///
+/// `isOnTarget` means only "the target app is frontmost". When it already
+/// is, nothing else happens: no Accessibility reads or writes at all, so the
+/// person's caret is never moved (element identity is unreliable in web and
+/// Electron views, and setting focus on a live field can move the caret).
+/// When another app is in front, `attempt` brings the target back (activate
+/// the app, then put focus on the frozen element), up to 3 tries 25 ms apart.
 enum FocusRestore {
     static let tries = 3
     static let gapMs = 25
-    static let activateSettleMs = 60
 
     enum Result: Equatable {
         case alreadyThere
         case restored
-        case restoredByActivate
         case failed
 
         var isOnTarget: Bool { self != .failed }
@@ -132,7 +127,6 @@ enum FocusRestore {
 
     static func run(isOnTarget: () async -> Bool,
                     attempt: () async -> Void,
-                    activate: () async -> Void,
                     sleepMs: (Int) async -> Void) async -> Result {
         if await isOnTarget() { return .alreadyThere }
         for _ in 0..<tries {
@@ -140,9 +134,7 @@ enum FocusRestore {
             await sleepMs(gapMs)
             if await isOnTarget() { return .restored }
         }
-        await activate()
-        await sleepMs(activateSettleMs)
-        return await isOnTarget() ? .restoredByActivate : .failed
+        return .failed
     }
 }
 

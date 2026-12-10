@@ -54,20 +54,19 @@ enum TextInserter {
 
         if let pid = target.pid {
             let element = target.element
+            nonisolated(unsafe) let frozenElement = element
             let result = await FocusRestore.run(
-                isOnTarget: { await isOnTarget(pid: pid, element: element) },
+                isOnTarget: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
                 attempt: {
-                    _ = try? await withHardTimeout(seconds: FocusContext.overallTimeout) {
-                        AXRead.restoreFocus(pid: pid, element: element)
-                    }
-                },
-                activate: {
                     _ = NSRunningApplication(processIdentifier: pid)?.activate()
+                    _ = try? await withHardTimeout(seconds: FocusContext.overallTimeout) {
+                        AXRead.restoreFocus(pid: pid, element: frozenElement)
+                    }
                 },
                 sleepMs: { ms in try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000) }
             )
             if result != .alreadyThere {
-                FileHandle.standardError.write(Data("[paste] focus had moved since key-up: \(result)\n".utf8))
+                FileHandle.standardError.write(Data("[paste] another app was in front at paste time: \(result)\n".utf8))
             }
             guard result.isOnTarget else {
                 // Never paste into whatever has focus now.
@@ -126,19 +125,6 @@ enum TextInserter {
     @MainActor
     private final class PasteSession {
         var keepOurs = false
-    }
-
-    @MainActor
-    private static func isOnTarget(pid: pid_t, element: AXUIElement?) async -> Bool {
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard front == pid else { return false }
-        guard let element else { return true }
-        nonisolated(unsafe) let el = element
-        // An app that will not answer in time is given the benefit of the
-        // doubt: it is frontmost, which is what the old code checked.
-        return (try? await withHardTimeout(seconds: Double(FocusContext.messagingTimeout) + 0.05) {
-            AXRead.isFocused(pid: pid, element: el, frontmostPid: front)
-        }) ?? true
     }
 
     /// Reads the target field at 150 ms and, if that shows no change, at

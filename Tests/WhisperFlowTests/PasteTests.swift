@@ -3,36 +3,26 @@ import AppKit
 @testable import WhisperFlow
 
 final class FocusRestoreTests: XCTestCase {
-    func testNothingHappensWhenFocusNeverMoved() async {
-        var attempts = 0, activations = 0
-        let result = await FocusRestore.run(isOnTarget: { true }, attempt: { attempts += 1 },
-                                            activate: { activations += 1 }, sleepMs: { _ in })
+    func testSameAppFrontmostPastesWithoutTouchingFocus() async {
+        var attempts = 0
+        let result = await FocusRestore.run(isOnTarget: { true }, attempt: { attempts += 1 }, sleepMs: { _ in })
         XCTAssertEqual(result, .alreadyThere)
-        XCTAssertEqual(attempts, 0)
-        XCTAssertEqual(activations, 0)
+        XCTAssertEqual(attempts, 0, "no Accessibility reads or writes when the target app is in front")
     }
 
-    func testSecondTryPutsFocusBack() async {
+    func testSecondTryBringsTheAppBack() async {
         var checks = 0, attempts = 0, slept: [Int] = []
         let result = await FocusRestore.run(isOnTarget: { checks += 1; return checks >= 3 },
-                                            attempt: { attempts += 1 }, activate: { XCTFail() },
-                                            sleepMs: { slept.append($0) })
+                                            attempt: { attempts += 1 }, sleepMs: { slept.append($0) })
         XCTAssertEqual(result, .restored)
         XCTAssertEqual(attempts, 2)
         XCTAssertEqual(slept, [25, 25])
     }
 
-    func testActivateIsTheLastResortAfterThreeTries() async {
-        var attempts = 0, activated = false
-        let result = await FocusRestore.run(isOnTarget: { activated }, attempt: { attempts += 1 },
-                                            activate: { activated = true }, sleepMs: { _ in })
+    func testGivesUpAfterThreeTriesRatherThanPastingElsewhere() async {
+        var attempts = 0
+        let result = await FocusRestore.run(isOnTarget: { false }, attempt: { attempts += 1 }, sleepMs: { _ in })
         XCTAssertEqual(attempts, 3)
-        XCTAssertEqual(result, .restoredByActivate)
-        XCTAssertTrue(result.isOnTarget)
-    }
-
-    func testGivesUpRatherThanPastingElsewhere() async {
-        let result = await FocusRestore.run(isOnTarget: { false }, attempt: {}, activate: {}, sleepMs: { _ in })
         XCTAssertEqual(result, .failed)
         XCTAssertFalse(result.isOnTarget)
     }
