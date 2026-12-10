@@ -4,34 +4,100 @@ import ApplicationServices
 import Carbon.HIToolbox
 
 /// Where a dictation's text must land, frozen when the key is released: the
-/// frontmost app and the focused text element at that moment, plus what the
-/// field held then (for the landed check) and the character before the caret
-/// (for the leading space). Field text is kept in memory only and is never
-/// logged.
+/// frontmost app and the focused text element at that moment, the character
+/// before the caret (for the leading space), and what the landed check
+/// compares against. That is the field's character count where the app
+/// supports it; only where it does not (and the app is not a terminal) the
+/// field text itself, held in memory and never logged.
 struct PasteTarget: @unchecked Sendable {
     let pid: pid_t?
     let bundleID: String?
     /// The focused element at key-up. Nil when Accessibility could not say.
     let element: AXUIElement?
-    let valueBefore: String?
     let caretCharacter: String?
+    /// How the landed check measures the field.
+    let measure: PasteMeasure
 
-    static let none = PasteTarget(pid: nil, bundleID: nil, element: nil, valueBefore: nil, caretCharacter: nil)
+    static let none = PasteTarget(pid: nil, bundleID: nil, element: nil, caretCharacter: nil, measure: .none)
 
     /// Called at key-up on the main actor. The app is read at once; the
-    /// Accessibility part runs off the main actor, bounded like every other
-    /// AX read (0.3 s per message, 0.5 s in all), alongside the decode.
+    /// Accessibility part runs off the main actor alongside the decode. The
+    /// element and caret come first under their own bound (as v2026.12.9
+    /// read the caret), so a slow field read later can never lose them.
     @MainActor
     static func freeze() -> Task<PasteTarget, Never> {
         let app = NSWorkspace.shared.frontmostApplication
         let pid = app?.processIdentifier
         let bundleID = app?.bundleIdentifier
+        let isTerminal = AppKind.from(bundleID: bundleID) == .terminal
         return Task.detached {
-            let read = try? await withHardTimeout(seconds: FocusContext.overallTimeout) {
-                AXRead.focusedElementSnapshot()
+            let focus = try? await withHardTimeout(seconds: FocusContext.overallTimeout) {
+                AXRead.focusedElementAndCaret()
             }
-            return PasteTarget(pid: pid, bundleID: bundleID, element: read?.element,
-                               valueBefore: read?.value, caretCharacter: read?.caret)
+            guard let focus else {
+                return PasteTarget(pid: pid, bundleID: bundleID, element: nil, caretCharacter: nil, measure: .none)
+            }
+            let measure = await PasteMeasure.take(element: focus.element, allowValue: !isTerminal)
+            return PasteTarget(pid: pid, bundleID: bundleID, element: focus.element,
+                               caretCharacter: focus.caret, measure: measure)
+        }
+    }
+}
+
+/// What the landed check compares: a character count (cheap, no text held),
+/// or, where the app has no count, the field text. Terminals never have
+/// their text read: their value is the whole scrollback.
+enum PasteMeasure: @unchecked Sendable {
+    case count(Int)
+    case value(String)
+    case none
+
+    /// Each read gets its own bound.
+    static let readTimeout: Double = 0.3
+
+    enum Kind: Equatable { case count, value, none }
+
+    var kind: Kind {
+        switch self {
+        case .count: return .count
+        case .value: return .value
+        case .none: return .none
+        }
+    }
+
+    /// Pure: how to measure, given what the app supports.
+    static func kind(countSupported: Bool, isTerminal: Bool) -> Kind {
+        if countSupported { return .count }
+        return isTerminal ? .none : .value
+    }
+
+    static func take(element: AXUIElement, allowValue: Bool) async -> PasteMeasure {
+        nonisolated(unsafe) let el = element
+        let count = (try? await withHardTimeout(seconds: readTimeout) { AXRead.characterCount(of: el) }) ?? nil
+        switch kind(countSupported: count != nil, isTerminal: !allowValue) {
+        case .count: return .count(count!)
+        case .none: return .none
+        case .value:
+            let value = (try? await withHardTimeout(seconds: readTimeout) { AXRead.value(of: el) }) ?? nil
+            return value.map(PasteMeasure.value) ?? .none
+        }
+    }
+
+    var countValue: Int? { if case .count(let n) = self { return n }; return nil }
+    var textValue: String? { if case .value(let v) = self { return v }; return nil }
+
+    /// The same measurement again, after the paste.
+    func readAgain(element: AXUIElement) async -> PasteMeasure {
+        nonisolated(unsafe) let el = element
+        switch kind {
+        case .count:
+            let n = (try? await withHardTimeout(seconds: Self.readTimeout) { AXRead.characterCount(of: el) }) ?? nil
+            return n.map(PasteMeasure.count) ?? .none
+        case .value:
+            let v = (try? await withHardTimeout(seconds: Self.readTimeout) { AXRead.value(of: el) }) ?? nil
+            return v.map(PasteMeasure.value) ?? .none
+        case .none:
+            return .none
         }
     }
 }
@@ -41,7 +107,6 @@ struct PasteTarget: @unchecked Sendable {
 enum AXRead {
     struct Snapshot: @unchecked Sendable {
         let element: AXUIElement
-        let value: String?
         let caret: String?
     }
 
@@ -56,9 +121,19 @@ enum AXRead {
         return element
     }
 
-    static func focusedElementSnapshot() -> Snapshot? {
+    static func focusedElementAndCaret() -> Snapshot? {
         guard let element = focusedElement() else { return nil }
-        return Snapshot(element: element, value: value(of: element), caret: characterBeforeCaret(in: element))
+        return Snapshot(element: element, caret: characterBeforeCaret(in: element))
+    }
+
+    /// kAXNumberOfCharactersAttribute: a number, cheap, no text. Nil when
+    /// the element does not support it.
+    static func characterCount(of element: AXUIElement) -> Int? {
+        _ = AXUIElementSetMessagingTimeout(element, FocusContext.messagingTimeout)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &ref) == .success,
+              let number = ref as? NSNumber else { return nil }
+        return number.intValue
     }
 
     static func value(of element: AXUIElement) -> String? {
@@ -150,21 +225,25 @@ enum PasteCheck {
         case unknown
     }
 
-    /// `reads` are the values after the paste in order (nil = could not
-    /// read). `clipboardRead` is whether the target asked for our clipboard
-    /// item: an app that read it did receive the paste, even if its field
-    /// value does not show it yet (web views update late), so that can only
-    /// be landed or unknown, never not_landed. Saying "Didn't paste" there
-    /// would invite a second ⌘V and a doubled dictation.
-    static func outcome(before: String?, reads: [String?], clipboardRead: Bool) -> Outcome {
-        guard let before else { return .unknown }
+    /// `before` and `reads` are the field's measure (character count, or
+    /// text where the app has no count) at key-up and after the paste, in
+    /// order; nil means it could not be read. `clipboardRead` is whether the
+    /// target asked for our clipboard item: an app that read it did receive
+    /// the paste, even if its field does not show it yet (web views update
+    /// late), so that can only be landed or unknown, never not_landed.
+    /// Saying "Didn't paste" there would invite a second ⌘V and a doubled
+    /// dictation. With nothing to measure (terminals, unreadable fields) the
+    /// clipboard read is the only evidence: landed if it happened, else
+    /// unknown.
+    static func outcome<T: Equatable>(before: T?, reads: [T?], clipboardRead: Bool) -> Outcome {
+        guard let before else { return clipboardRead ? .landed : .unknown }
         if reads.contains(where: { $0 != nil && $0 != before }) { return .landed }
         if !reads.isEmpty, reads.allSatisfy({ $0 == before }), !clipboardRead { return .notLanded }
         return .unknown
     }
 
     /// The first read decides early when it already shows a change.
-    static func needsSecondRead(before: String?, first: String?) -> Bool {
+    static func needsSecondRead<T: Equatable>(before: T?, first: T?) -> Bool {
         guard let before else { return false }
         return first == nil || first == before
     }

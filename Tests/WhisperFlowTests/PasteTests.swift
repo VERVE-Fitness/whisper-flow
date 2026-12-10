@@ -45,6 +45,33 @@ final class PasteCheckTests: XCTestCase {
         XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi", "Hi"], clipboardRead: true), .unknown)
     }
 
+    func testCharacterCountsWorkTheSameWay() {
+        XCTAssertEqual(PasteCheck.outcome(before: 120, reads: [154], clipboardRead: true), .landed)
+        XCTAssertEqual(PasteCheck.outcome(before: 120, reads: [120, 120], clipboardRead: false), .notLanded)
+        XCTAssertEqual(PasteCheck.outcome(before: 120, reads: [120, 120], clipboardRead: true), .unknown)
+        XCTAssertEqual(PasteCheck.outcome(before: 120, reads: [nil, nil], clipboardRead: false), .unknown)
+        XCTAssertTrue(PasteCheck.needsSecondRead(before: 120, first: 120))
+        XCTAssertFalse(PasteCheck.needsSecondRead(before: 120, first: 130))
+    }
+
+    func testNothingToMeasureLeansOnTheClipboardRead() {
+        // Terminals, and fields with neither a count nor a value.
+        XCTAssertEqual(PasteCheck.outcome(before: Optional<Int>.none, reads: [], clipboardRead: true), .landed)
+        XCTAssertEqual(PasteCheck.outcome(before: Optional<Int>.none, reads: [], clipboardRead: false), .unknown)
+    }
+
+    func testMeasureChoosesCountThenValueAndNeverReadsATerminal() {
+        XCTAssertEqual(PasteMeasure.kind(countSupported: true, isTerminal: false), .count)
+        XCTAssertEqual(PasteMeasure.kind(countSupported: true, isTerminal: true), .count)
+        XCTAssertEqual(PasteMeasure.kind(countSupported: false, isTerminal: false), .value)
+        XCTAssertEqual(PasteMeasure.kind(countSupported: false, isTerminal: true), .none)
+        XCTAssertEqual(PasteMeasure.readTimeout, 0.3)
+        XCTAssertEqual(PasteMeasure.count(4).countValue, 4)
+        XCTAssertNil(PasteMeasure.count(4).textValue)
+        XCTAssertEqual(PasteMeasure.value("a").textValue, "a")
+        XCTAssertEqual(AppKind.from(bundleID: "com.apple.Terminal"), .terminal)
+    }
+
     func testUnreadableFieldIsUnknown() {
         XCTAssertEqual(PasteCheck.outcome(before: nil, reads: ["x"], clipboardRead: false), .unknown)
         XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi", nil], clipboardRead: false), .unknown)
@@ -55,7 +82,7 @@ final class PasteCheckTests: XCTestCase {
         XCTAssertFalse(PasteCheck.needsSecondRead(before: "a", first: "ab"))
         XCTAssertTrue(PasteCheck.needsSecondRead(before: "a", first: "a"))
         XCTAssertTrue(PasteCheck.needsSecondRead(before: "a", first: nil))
-        XCTAssertFalse(PasteCheck.needsSecondRead(before: nil, first: nil))
+        XCTAssertFalse(PasteCheck.needsSecondRead(before: Optional<String>.none, first: nil))
         XCTAssertEqual(PasteCheck.firstReadMs, 150)
         XCTAssertEqual(PasteCheck.secondReadMs, 500)
         XCTAssertEqual(PasteCheck.Outcome.notLanded.rawValue, "not_landed")

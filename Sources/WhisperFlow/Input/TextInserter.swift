@@ -46,8 +46,8 @@ enum TextInserter {
         if let targetTask {
             target = await targetTask.value
         } else {
-            target = PasteTarget(pid: nil, bundleID: nil, element: nil, valueBefore: nil,
-                                 caretCharacter: await characterBeforeCaret())
+            target = PasteTarget(pid: nil, bundleID: nil, element: nil,
+                                 caretCharacter: await characterBeforeCaret(), measure: .none)
         }
         let currentApp = target.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let toInsert = withLeadingSpace(text, priorCharacter: target.caretCharacter, currentApp: currentApp)
@@ -104,9 +104,9 @@ enum TextInserter {
 
         let session = PasteSession()
         let element = target.element
-        let before = target.valueBefore
+        let measure = target.measure
         let check = Task { @MainActor () -> PasteCheck.Outcome in
-            let outcome = await runPasteCheck(element: element, before: before, provider: provider)
+            let outcome = await runPasteCheck(element: element, before: measure, provider: provider)
             if outcome == .notLanded {
                 // Leave the text where ⌘V finds it, and do not restore.
                 session.keepOurs = true
@@ -142,27 +142,42 @@ enum TextInserter {
         var keepOurs = false
     }
 
-    /// Reads the target field at 150 ms and, if that shows no change, at
-    /// 500 ms. Values stay in memory; nothing here is logged.
+    /// Measures the target field again at 150 ms and, if that shows no
+    /// change, at 500 ms: its character count, or its text only where the
+    /// app has no count. Nothing here is logged.
     @MainActor
-    private static func runPasteCheck(element: AXUIElement?, before: String?,
+    private static func runPasteCheck(element: AXUIElement?, before: PasteMeasure,
                                       provider: PasteDataProvider) async -> PasteCheck.Outcome {
-        guard let element, before != nil else { return .unknown }
-        nonisolated(unsafe) let el = element
-        func read() async -> String? {
-            (try? await withHardTimeout(seconds: FocusContext.overallTimeout) { AXRead.value(of: el) }) ?? nil
-        }
         let start = Date()
-        try? await Task.sleep(nanoseconds: UInt64(PasteCheck.firstReadMs) * 1_000_000)
-        var reads = [await read()]
-        if PasteCheck.needsSecondRead(before: before, first: reads[0]) {
+        func sleepUntil(_ ms: Int) async {
             let waited = Int(Date().timeIntervalSince(start) * 1000)
-            if waited < PasteCheck.secondReadMs {
-                try? await Task.sleep(nanoseconds: UInt64(PasteCheck.secondReadMs - waited) * 1_000_000)
-            }
-            reads.append(await read())
+            if waited < ms { try? await Task.sleep(nanoseconds: UInt64(ms - waited) * 1_000_000) }
         }
-        return PasteCheck.outcome(before: before, reads: reads, clipboardRead: provider.readAt != nil)
+        guard let element, before.kind != .none else {
+            // Nothing to measure: wait for the target to read the clipboard.
+            await sleepUntil(PasteCheck.secondReadMs)
+            return PasteCheck.outcome(before: Optional<Int>.none, reads: [], clipboardRead: provider.readAt != nil)
+        }
+        await sleepUntil(PasteCheck.firstReadMs)
+        let first = await before.readAgain(element: element)
+        switch before {
+        case .count(let b):
+            var r: [Int?] = [first.countValue]
+            if PasteCheck.needsSecondRead(before: b, first: r[0]) {
+                await sleepUntil(PasteCheck.secondReadMs)
+                r.append(await before.readAgain(element: element).countValue)
+            }
+            return PasteCheck.outcome(before: b, reads: r, clipboardRead: provider.readAt != nil)
+        case .value(let b):
+            var r: [String?] = [first.textValue]
+            if PasteCheck.needsSecondRead(before: b, first: r[0]) {
+                await sleepUntil(PasteCheck.secondReadMs)
+                r.append(await before.readAgain(element: element).textValue)
+            }
+            return PasteCheck.outcome(before: b, reads: r, clipboardRead: provider.readAt != nil)
+        case .none:
+            return .unknown
+        }
     }
 
     @MainActor
