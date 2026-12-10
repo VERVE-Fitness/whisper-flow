@@ -1,0 +1,162 @@
+import XCTest
+import AppKit
+@testable import WhisperFlow
+
+final class FocusRestoreTests: XCTestCase {
+    func testNothingHappensWhenFocusNeverMoved() async {
+        var attempts = 0, activations = 0
+        let result = await FocusRestore.run(isOnTarget: { true }, attempt: { attempts += 1 },
+                                            activate: { activations += 1 }, sleepMs: { _ in })
+        XCTAssertEqual(result, .alreadyThere)
+        XCTAssertEqual(attempts, 0)
+        XCTAssertEqual(activations, 0)
+    }
+
+    func testSecondTryPutsFocusBack() async {
+        var checks = 0, attempts = 0, slept: [Int] = []
+        let result = await FocusRestore.run(isOnTarget: { checks += 1; return checks >= 3 },
+                                            attempt: { attempts += 1 }, activate: { XCTFail() },
+                                            sleepMs: { slept.append($0) })
+        XCTAssertEqual(result, .restored)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(slept, [25, 25])
+    }
+
+    func testActivateIsTheLastResortAfterThreeTries() async {
+        var attempts = 0, activated = false
+        let result = await FocusRestore.run(isOnTarget: { activated }, attempt: { attempts += 1 },
+                                            activate: { activated = true }, sleepMs: { _ in })
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(result, .restoredByActivate)
+        XCTAssertTrue(result.isOnTarget)
+    }
+
+    func testGivesUpRatherThanPastingElsewhere() async {
+        let result = await FocusRestore.run(isOnTarget: { false }, attempt: {}, activate: {}, sleepMs: { _ in })
+        XCTAssertEqual(result, .failed)
+        XCTAssertFalse(result.isOnTarget)
+    }
+}
+
+final class PasteCheckTests: XCTestCase {
+    func testChangedFieldIsLanded() {
+        XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi there"], clipboardRead: true), .landed)
+        XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi", "Hi there"], clipboardRead: false), .landed)
+        XCTAssertEqual(PasteCheck.outcome(before: "", reads: [nil, "x"], clipboardRead: false), .landed)
+    }
+
+    func testUnchangedFieldWithNoClipboardReadIsNotLanded() {
+        XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi", "Hi"], clipboardRead: false), .notLanded)
+    }
+
+    func testUnchangedFieldThatReadTheClipboardIsOnlyUnknown() {
+        // A web view that took the paste but has not updated its value yet
+        // must not be told to paste again.
+        XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi", "Hi"], clipboardRead: true), .unknown)
+    }
+
+    func testUnreadableFieldIsUnknown() {
+        XCTAssertEqual(PasteCheck.outcome(before: nil, reads: ["x"], clipboardRead: false), .unknown)
+        XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: ["Hi", nil], clipboardRead: false), .unknown)
+        XCTAssertEqual(PasteCheck.outcome(before: "Hi", reads: [], clipboardRead: false), .unknown)
+    }
+
+    func testSecondReadOnlyWhenTheFirstShowedNothing() {
+        XCTAssertFalse(PasteCheck.needsSecondRead(before: "a", first: "ab"))
+        XCTAssertTrue(PasteCheck.needsSecondRead(before: "a", first: "a"))
+        XCTAssertTrue(PasteCheck.needsSecondRead(before: "a", first: nil))
+        XCTAssertFalse(PasteCheck.needsSecondRead(before: nil, first: nil))
+        XCTAssertEqual(PasteCheck.firstReadMs, 150)
+        XCTAssertEqual(PasteCheck.secondReadMs, 500)
+        XCTAssertEqual(PasteCheck.Outcome.notLanded.rawValue, "not_landed")
+    }
+}
+
+final class ClipboardRestoreTests: XCTestCase {
+    func testRestoreHalfASecondAfterTheReadOrOneSecondWithout() {
+        let posted = Date(timeIntervalSince1970: 1000)
+        XCTAssertEqual(ClipboardRestore.deadline(postedAt: posted, readAt: nil), posted.addingTimeInterval(1.0))
+        XCTAssertEqual(ClipboardRestore.deadline(postedAt: posted, readAt: posted.addingTimeInterval(0.04)),
+                       posted.addingTimeInterval(0.54))
+    }
+
+    func testNeverRestoreOverSomethingCopiedSince() {
+        XCTAssertTrue(ClipboardRestore.shouldRestore(currentChangeCount: 7, ourChangeCount: 7, keepOurs: false))
+        XCTAssertFalse(ClipboardRestore.shouldRestore(currentChangeCount: 8, ourChangeCount: 7, keepOurs: false))
+        XCTAssertFalse(ClipboardRestore.shouldRestore(currentChangeCount: 7, ourChangeCount: 7, keepOurs: true))
+    }
+
+    @MainActor
+    func testSnapshotRoundTripsEveryItemAndType() {
+        let pb = NSPasteboard(name: NSPasteboard.Name("wf-test-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        let a = NSPasteboardItem()
+        a.setString("plain", forType: .string)
+        a.setData(Data("{\\rtf1 x}".utf8), forType: .rtf)
+        let b = NSPasteboardItem()
+        b.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        pb.clearContents()
+        pb.writeObjects([a, b])
+        let snap = ClipboardSnapshot.capture(pb)
+        XCTAssertEqual(snap.items.count, 2)
+
+        pb.clearContents()
+        pb.setString("dictated", forType: .string)
+        snap.restore(to: pb)
+        XCTAssertEqual(ClipboardSnapshot.capture(pb).items, snap.items)
+        XCTAssertEqual(pb.pasteboardItems?.first?.string(forType: .string), "plain")
+        XCTAssertEqual(pb.pasteboardItems?.last?.data(forType: .png), Data([0x89, 0x50, 0x4E, 0x47]))
+    }
+
+    @MainActor
+    func testEmptyClipboardRestoresEmpty() {
+        let pb = NSPasteboard(name: NSPasteboard.Name("wf-test-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        let snap = ClipboardSnapshot.capture(pb)
+        pb.setString("dictated", forType: .string)
+        snap.restore(to: pb)
+        XCTAssertNil(pb.string(forType: .string))
+    }
+
+    func testProviderRecordsTheFirstRead() {
+        let provider = PasteDataProvider(text: "Hello")
+        XCTAssertNil(provider.readAt)
+        let item = NSPasteboardItem()
+        provider.pasteboard(nil, item: item, provideDataForType: .string)
+        XCTAssertNotNil(provider.readAt)
+        XCTAssertEqual(item.string(forType: .string), "Hello")
+        XCTAssertEqual(PasteboardMarkers.transient.rawValue, "org.nspasteboard.TransientType")
+        XCTAssertEqual(PasteboardMarkers.concealed.rawValue, "org.nspasteboard.ConcealedType")
+    }
+}
+
+final class PasteKeyTests: XCTestCase {
+    func testQwertyUsesNine() {
+        XCTAssertEqual(PasteKey.keyCode { $0 == 9 ? "v" : "x" }, 9)
+    }
+
+    func testOtherLayoutsFindTheirV() {
+        // Dvorak puts V on key code 47.
+        XCTAssertEqual(PasteKey.keyCode { $0 == 47 ? "V" : ($0 == 9 ? "." : "q") }, 47)
+    }
+
+    func testFallsBackToNine() {
+        XCTAssertEqual(PasteKey.keyCode { _ in nil }, 9)
+    }
+
+    @MainActor
+    func testCurrentLayoutGivesAKeyCode() {
+        XCTAssertLessThan(PasteKey.current(), 128)
+    }
+}
+
+final class PasteUsageTests: XCTestCase {
+    func testUsageEntryWritesPasteCheck() throws {
+        var extras = UsageLog.Extras()
+        extras.pasteCheck = PasteCheck.Outcome.notLanded.rawValue
+        let entry = UsageLog.makeEntry(mode: "hotkey", audioSeconds: 1, rawChars: 0, cleanedChars: 0,
+                                       sttMs: 0, cleanupMs: 0, cleanupBackend: "-", extras: extras)
+        XCTAssertTrue(String(data: try JSONEncoder().encode(entry), encoding: .utf8)!.contains("\"paste_check\":\"not_landed\""))
+    }
+}

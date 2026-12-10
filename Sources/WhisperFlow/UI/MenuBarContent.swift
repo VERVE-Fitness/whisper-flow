@@ -107,6 +107,11 @@ struct MenuBarContent: View {
 
         Divider()
 
+        Button("Paste last dictation again") {
+            state.pasteLastDictationAgain()
+        }
+        .disabled(state.lastDictationText == nil)
+
         Button("Show Transcript Window") {
             openTranscriptWindow()
         }

@@ -8,77 +8,183 @@ import ApplicationServices
 /// on the pasteboard. Never activates our own app, so the target app keeps
 /// focus throughout.
 enum TextInserter {
-    private static let restoreDelay: TimeInterval = 0.3
-
-    enum Outcome {
+    enum Outcome: Equatable {
         case inserted
         case copiedOnly   // Accessibility not granted; text left on the clipboard.
+        /// Focus had moved off the frozen target and could not be put back.
+        /// Nothing was pasted anywhere; the text is on the clipboard.
+        case focusLost
     }
 
-    /// Insert `text` at the current cursor position if Accessibility is
-    /// trusted; otherwise just place it on the clipboard so the user can
-    /// paste manually.
-    /// Async only because the "does this need a leading space?" check reads
-    /// the target app over the accessibility API, and that read is now bounded
-    /// off the main actor instead of stalling on an unresponsive app.
-    /// Deliberately @MainActor: everything else here (the pasteboard, the
-    /// frontmost app, the synthetic Cmd+V) stays exactly where it was.
-    /// `prefetchedCaret` is the character-before-caret read, started when
-    /// the key was released so it ran alongside the decode; nil reads it now.
+    struct Insertion {
+        let outcome: Outcome
+        /// Resolves to the landed check once its last read is done (up to
+        /// about 0.8 s after the paste). Nil when nothing was pasted.
+        let pasteCheck: Task<PasteCheck.Outcome, Never>?
+    }
+
+    /// Insert `text` into the frozen target if Accessibility is trusted;
+    /// otherwise just place it on the clipboard so the user can paste
+    /// manually.
+    ///
+    /// `target` is the app and field frozen at key-up (nil: whatever is
+    /// frontmost now, as "Paste last dictation again" wants). If focus has
+    /// moved since, it is put back first (see FocusRestore); if that fails,
+    /// nothing is pasted anywhere and the text is left on the clipboard.
+    /// `clipboard` is the person's clipboard captured at key-up, reused when
+    /// nothing has been copied since so the paste does not wait on it.
     @MainActor
     static func insert(_ text: String, accessibilityTrusted: Bool,
-                       prefetchedCaret: Task<String?, Never>? = nil) async -> Outcome {
+                       target targetTask: Task<PasteTarget, Never>? = nil,
+                       clipboard: ClipboardSnapshot? = nil) async -> Insertion {
         guard accessibilityTrusted else {
             copyToPasteboard(text)
-            return .copiedOnly
+            return Insertion(outcome: .copiedOnly, pasteCheck: nil)
         }
 
-        let currentApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let caret: String?
-        if let prefetchedCaret {
-            caret = await prefetchedCaret.value
+        let target: PasteTarget
+        if let targetTask {
+            target = await targetTask.value
         } else {
-            caret = await characterBeforeCaret()
+            target = PasteTarget(pid: nil, bundleID: nil, element: nil, valueBefore: nil,
+                                 caretCharacter: await characterBeforeCaret())
         }
-        let toInsert = withLeadingSpace(text, priorCharacter: caret, currentApp: currentApp)
+        let currentApp = target.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let toInsert = withLeadingSpace(text, priorCharacter: target.caretCharacter, currentApp: currentApp)
 
-        let pasteboard = NSPasteboard.general
-        let previous = pasteboard.string(forType: .string)
-        let previousChangeCount = pasteboard.changeCount
-
-        copyToPasteboard(toInsert)
-        synthesizeCmdV()
-
-        // Restore the previous clipboard contents shortly after, but only if
-        // nothing else has touched the pasteboard in the meantime (avoid
-        // clobbering something the user copied right after dictation).
-        DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-            guard pasteboard.changeCount == previousChangeCount + 1 else { return }
-            if let previous {
-                pasteboard.clearContents()
-                pasteboard.setString(previous, forType: .string)
-            } else {
-                pasteboard.clearContents()
+        if let pid = target.pid {
+            let element = target.element
+            let result = await FocusRestore.run(
+                isOnTarget: { await isOnTarget(pid: pid, element: element) },
+                attempt: {
+                    _ = try? await withHardTimeout(seconds: FocusContext.overallTimeout) {
+                        AXRead.restoreFocus(pid: pid, element: element)
+                    }
+                },
+                activate: {
+                    _ = NSRunningApplication(processIdentifier: pid)?.activate()
+                },
+                sleepMs: { ms in try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000) }
+            )
+            if result != .alreadyThere {
+                FileHandle.standardError.write(Data("[paste] focus had moved since key-up: \(result)\n".utf8))
+            }
+            guard result.isOnTarget else {
+                // Never paste into whatever has focus now.
+                copyToPasteboard(toInsert, marked: true)
+                return Insertion(outcome: .focusLost, pasteCheck: nil)
             }
         }
 
-        lastInsertion = (currentApp, Date())
-        return .inserted
+        let pasteboard = NSPasteboard.general
+        let saved = (clipboard?.changeCount == pasteboard.changeCount ? clipboard : nil)
+            ?? ClipboardSnapshot.capture(pasteboard)
+
+        let provider = PasteDataProvider(text: toInsert)
+        let item = NSPasteboardItem()
+        item.setDataProvider(provider, forTypes: [.string])
+        item.setData(Data(), forType: PasteboardMarkers.transient)
+        item.setData(Data(), forType: PasteboardMarkers.concealed)
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
+        let ourChangeCount = pasteboard.changeCount
+
+        synthesizeCmdV(keyCode: PasteKey.current())
+        let postedAt = Date()
+        lastInsertion = (currentApp, postedAt)
+
+        let session = PasteSession()
+        let element = target.element
+        let before = target.valueBefore
+        let check = Task { @MainActor () -> PasteCheck.Outcome in
+            let outcome = await runPasteCheck(element: element, before: before, provider: provider)
+            if outcome == .notLanded {
+                // Leave the text where ⌘V finds it, and do not restore.
+                session.keepOurs = true
+                copyToPasteboard(toInsert, marked: true)
+            }
+            return outcome
+        }
+
+        // Give the person's clipboard back 500 ms after the target read our
+        // item, or after 1 s if no read was seen; never over something they
+        // copied in between. `provider` stays alive until then.
+        Task { @MainActor in
+            while Date() < ClipboardRestore.deadline(postedAt: postedAt, readAt: provider.readAt) {
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            guard ClipboardRestore.shouldRestore(currentChangeCount: pasteboard.changeCount,
+                                                 ourChangeCount: ourChangeCount,
+                                                 keepOurs: session.keepOurs) else { return }
+            saved.restore(to: pasteboard)
+        }
+
+        return Insertion(outcome: .inserted, pasteCheck: check)
     }
 
-    private static func copyToPasteboard(_ text: String) {
+    /// Shared between the landed check and the clipboard restore.
+    @MainActor
+    private final class PasteSession {
+        var keepOurs = false
+    }
+
+    @MainActor
+    private static func isOnTarget(pid: pid_t, element: AXUIElement?) async -> Bool {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard front == pid else { return false }
+        guard let element else { return true }
+        nonisolated(unsafe) let el = element
+        // An app that will not answer in time is given the benefit of the
+        // doubt: it is frontmost, which is what the old code checked.
+        return (try? await withHardTimeout(seconds: Double(FocusContext.messagingTimeout) + 0.05) {
+            AXRead.isFocused(pid: pid, element: el, frontmostPid: front)
+        }) ?? true
+    }
+
+    /// Reads the target field at 150 ms and, if that shows no change, at
+    /// 500 ms. Values stay in memory; nothing here is logged.
+    @MainActor
+    private static func runPasteCheck(element: AXUIElement?, before: String?,
+                                      provider: PasteDataProvider) async -> PasteCheck.Outcome {
+        guard let element, before != nil else { return .unknown }
+        nonisolated(unsafe) let el = element
+        func read() async -> String? {
+            (try? await withHardTimeout(seconds: FocusContext.overallTimeout) { AXRead.value(of: el) }) ?? nil
+        }
+        let start = Date()
+        try? await Task.sleep(nanoseconds: UInt64(PasteCheck.firstReadMs) * 1_000_000)
+        var reads = [await read()]
+        if PasteCheck.needsSecondRead(before: before, first: reads[0]) {
+            let waited = Int(Date().timeIntervalSince(start) * 1000)
+            if waited < PasteCheck.secondReadMs {
+                try? await Task.sleep(nanoseconds: UInt64(PasteCheck.secondReadMs - waited) * 1_000_000)
+            }
+            reads.append(await read())
+        }
+        return PasteCheck.outcome(before: before, reads: reads, clipboardRead: provider.readAt != nil)
+    }
+
+    @MainActor
+    private static func copyToPasteboard(_ text: String, marked: Bool = false) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        if marked {
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            item.setData(Data(), forType: PasteboardMarkers.transient)
+            item.setData(Data(), forType: PasteboardMarkers.concealed)
+            pasteboard.writeObjects([item])
+        } else {
+            pasteboard.setString(text, forType: .string)
+        }
     }
 
     /// Post a synthetic Cmd+V (key down then up) to the system HID event tap.
-    private static func synthesizeCmdV() {
-        let vKeyCode: CGKeyCode = 9 // kVK_ANSI_V
+    private static func synthesizeCmdV(keyCode: CGKeyCode) {
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
 
-        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false) else {
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return
         }
         keyDown.flags = .maskCommand
@@ -165,46 +271,14 @@ enum TextInserter {
     /// off the main actor. A timeout returns nil, which is already the
     /// "can't tell" path -- so an unresponsive app falls through to the
     /// insertion-history heuristic below instead of freezing the insert.
-    /// The bounded caret read, for callers that start it early.
-    static func characterBeforeCaretBounded() async -> String? {
-        await characterBeforeCaret()
-    }
-
     private static func characterBeforeCaret(timeout: TimeInterval = FocusContext.overallTimeout) async -> String? {
         do {
-            return try await withHardTimeout(seconds: timeout) { blockingCharacterBeforeCaret() }
+            return try await withHardTimeout(seconds: timeout) {
+                AXRead.focusedElement().flatMap { AXRead.characterBeforeCaret(in: $0) }
+            }
         } catch {
             FileHandle.standardError.write(Data("[ax] caret read did not answer within \(timeout)s; using the insertion-history heuristic\n".utf8))
             return nil
         }
-    }
-
-    /// The accessibility round trip itself. Synchronous by nature; never call
-    /// it on the main actor.
-    private static func blockingCharacterBeforeCaret() -> String? {
-        let systemWide = AXUIElementCreateSystemWide()
-        _ = AXUIElementSetMessagingTimeout(systemWide, FocusContext.messagingTimeout)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focusedRef else { return nil }
-        let element = focusedRef as! AXUIElement
-        _ = AXUIElementSetMessagingTimeout(element, FocusContext.messagingTimeout)
-
-        var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeRef else { return nil }
-
-        var range = CFRange()
-        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.location > 0 else { return nil }
-
-        var priorRange = CFRange(location: range.location - 1, length: 1)
-        guard let priorRangeValue = AXValueCreate(.cfRange, &priorRange) else { return nil }
-
-        var stringRef: CFTypeRef?
-        let err = AXUIElementCopyParameterizedAttributeValue(
-            element, kAXStringForRangeParameterizedAttribute as CFString, priorRangeValue, &stringRef
-        )
-        guard err == .success, let string = stringRef as? String, !string.isEmpty else { return nil }
-        return string
     }
 }

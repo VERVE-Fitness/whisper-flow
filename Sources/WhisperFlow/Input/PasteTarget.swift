@@ -1,0 +1,303 @@
+import Foundation
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+
+/// Where a dictation's text must land, frozen when the key is released: the
+/// frontmost app and the focused text element at that moment, plus what the
+/// field held then (for the landed check) and the character before the caret
+/// (for the leading space). Field text is kept in memory only and is never
+/// logged.
+struct PasteTarget: @unchecked Sendable {
+    let pid: pid_t?
+    let bundleID: String?
+    /// The focused element at key-up. Nil when Accessibility could not say.
+    let element: AXUIElement?
+    let valueBefore: String?
+    let caretCharacter: String?
+
+    static let none = PasteTarget(pid: nil, bundleID: nil, element: nil, valueBefore: nil, caretCharacter: nil)
+
+    /// Called at key-up on the main actor. The app is read at once; the
+    /// Accessibility part runs off the main actor, bounded like every other
+    /// AX read (0.3 s per message, 0.5 s in all), alongside the decode.
+    @MainActor
+    static func freeze() -> Task<PasteTarget, Never> {
+        let app = NSWorkspace.shared.frontmostApplication
+        let pid = app?.processIdentifier
+        let bundleID = app?.bundleIdentifier
+        return Task.detached {
+            let read = try? await withHardTimeout(seconds: FocusContext.overallTimeout) {
+                AXRead.focusedElementSnapshot()
+            }
+            return PasteTarget(pid: pid, bundleID: bundleID, element: read?.element,
+                               valueBefore: read?.value, caretCharacter: read?.caret)
+        }
+    }
+}
+
+/// Blocking Accessibility helpers. Never call these on the main actor; wrap
+/// them in `withHardTimeout`.
+enum AXRead {
+    struct Snapshot: @unchecked Sendable {
+        let element: AXUIElement
+        let value: String?
+        let caret: String?
+    }
+
+    static func focusedElement() -> AXUIElement? {
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, FocusContext.messagingTimeout)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return nil }
+        let element = focusedRef as! AXUIElement
+        _ = AXUIElementSetMessagingTimeout(element, FocusContext.messagingTimeout)
+        return element
+    }
+
+    static func focusedElementSnapshot() -> Snapshot? {
+        guard let element = focusedElement() else { return nil }
+        return Snapshot(element: element, value: value(of: element), caret: characterBeforeCaret(in: element))
+    }
+
+    static func value(of element: AXUIElement) -> String? {
+        _ = AXUIElementSetMessagingTimeout(element, FocusContext.messagingTimeout)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    static func characterBeforeCaret(in element: AXUIElement) -> String? {
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.location > 0 else { return nil }
+        var priorRange = CFRange(location: range.location - 1, length: 1)
+        guard let priorRangeValue = AXValueCreate(.cfRange, &priorRange) else { return nil }
+        var stringRef: CFTypeRef?
+        let err = AXUIElementCopyParameterizedAttributeValue(
+            element, kAXStringForRangeParameterizedAttribute as CFString, priorRangeValue, &stringRef
+        )
+        guard err == .success, let string = stringRef as? String, !string.isEmpty else { return nil }
+        return string
+    }
+
+    /// True when `pid` is frontmost and, if an element is given, it is the
+    /// focused one.
+    static func isFocused(pid: pid_t, element: AXUIElement?, frontmostPid: pid_t?) -> Bool {
+        guard frontmostPid == pid else { return false }
+        guard let element else { return true }
+        guard let current = focusedElement() else { return false }
+        return CFEqual(current, element)
+    }
+
+    /// One attempt to put focus back: bring the app forward, raise the
+    /// element's window, focus the element.
+    static func restoreFocus(pid: pid_t, element: AXUIElement?) {
+        let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(app, FocusContext.messagingTimeout)
+        _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        guard let element else { return }
+        _ = AXUIElementSetMessagingTimeout(element, FocusContext.messagingTimeout)
+        var windowRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowRef) == .success,
+           let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() {
+            let window = windowRef as! AXUIElement
+            _ = AXUIElementSetMessagingTimeout(window, FocusContext.messagingTimeout)
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+}
+
+/// Getting focus back to the frozen target before the paste. Pure driver so
+/// the order and the limits are testable: up to 3 tries 25 ms apart, then
+/// activating the app as a last resort.
+enum FocusRestore {
+    static let tries = 3
+    static let gapMs = 25
+    static let activateSettleMs = 60
+
+    enum Result: Equatable {
+        case alreadyThere
+        case restored
+        case restoredByActivate
+        case failed
+
+        var isOnTarget: Bool { self != .failed }
+    }
+
+    static func run(isOnTarget: () async -> Bool,
+                    attempt: () async -> Void,
+                    activate: () async -> Void,
+                    sleepMs: (Int) async -> Void) async -> Result {
+        if await isOnTarget() { return .alreadyThere }
+        for _ in 0..<tries {
+            await attempt()
+            await sleepMs(gapMs)
+            if await isOnTarget() { return .restored }
+        }
+        await activate()
+        await sleepMs(activateSettleMs)
+        return await isOnTarget() ? .restoredByActivate : .failed
+    }
+}
+
+/// Did the paste land? The focused field's value is read at 150 ms and at
+/// 500 ms after the paste and compared with what it held at key-up.
+enum PasteCheck {
+    static let firstReadMs = 150
+    static let secondReadMs = 500
+
+    enum Outcome: String, Equatable {
+        case landed
+        case notLanded = "not_landed"
+        case unknown
+    }
+
+    /// `reads` are the values after the paste in order (nil = could not
+    /// read). `clipboardRead` is whether the target asked for our clipboard
+    /// item: an app that read it did receive the paste, even if its field
+    /// value does not show it yet (web views update late), so that can only
+    /// be landed or unknown, never not_landed. Saying "Didn't paste" there
+    /// would invite a second ⌘V and a doubled dictation.
+    static func outcome(before: String?, reads: [String?], clipboardRead: Bool) -> Outcome {
+        guard let before else { return .unknown }
+        if reads.contains(where: { $0 != nil && $0 != before }) { return .landed }
+        if !reads.isEmpty, reads.allSatisfy({ $0 == before }), !clipboardRead { return .notLanded }
+        return .unknown
+    }
+
+    /// The first read decides early when it already shows a change.
+    static func needsSecondRead(before: String?, first: String?) -> Bool {
+        guard let before else { return false }
+        return first == nil || first == before
+    }
+}
+
+/// When to put the person's own clipboard back.
+enum ClipboardRestore {
+    static let afterReadSeconds: TimeInterval = 0.5
+    static let withoutReadSeconds: TimeInterval = 1.0
+
+    static func deadline(postedAt: Date, readAt: Date?) -> Date {
+        if let readAt { return readAt.addingTimeInterval(afterReadSeconds) }
+        return postedAt.addingTimeInterval(withoutReadSeconds)
+    }
+
+    /// Restore only if the clipboard still holds our item: anything the
+    /// person copied in between wins.
+    static func shouldRestore(currentChangeCount: Int, ourChangeCount: Int, keepOurs: Bool) -> Bool {
+        !keepOurs && currentChangeCount == ourChangeCount
+    }
+}
+
+/// Everything on the clipboard, every item and every type, so a dictation
+/// gives back an image, a file or rich text exactly as it found it.
+struct ClipboardSnapshot {
+    struct Item: Equatable {
+        var entries: [(type: NSPasteboard.PasteboardType, data: Data)]
+        static func == (a: Item, b: Item) -> Bool {
+            a.entries.map(\.type) == b.entries.map(\.type) && a.entries.map(\.data) == b.entries.map(\.data)
+        }
+    }
+
+    let items: [Item]
+    let changeCount: Int
+
+    @MainActor
+    static func capture(_ pasteboard: NSPasteboard = .general) -> ClipboardSnapshot {
+        let items = (pasteboard.pasteboardItems ?? []).map { item in
+            Item(entries: item.types.compactMap { type in item.data(forType: type).map { (type, $0) } })
+        }
+        return ClipboardSnapshot(items: items, changeCount: pasteboard.changeCount)
+    }
+
+    @MainActor
+    func restore(to pasteboard: NSPasteboard = .general) {
+        pasteboard.clearContents()
+        let restored: [NSPasteboardItem] = items.compactMap { item in
+            guard !item.entries.isEmpty else { return nil }
+            let out = NSPasteboardItem()
+            for entry in item.entries { out.setData(entry.data, forType: entry.type) }
+            return out
+        }
+        if !restored.isEmpty { pasteboard.writeObjects(restored) }
+    }
+}
+
+/// Marks from nspasteboard.org: clipboard managers skip transient items and
+/// do not show or store concealed ones, so a dictation does not end up in
+/// someone's clipboard history.
+enum PasteboardMarkers {
+    static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+}
+
+/// Supplies our text lazily so we can see the moment the target reads it.
+final class PasteDataProvider: NSObject, NSPasteboardItemDataProvider {
+    let text: String
+    private let lock = NSLock()
+    private var _readAt: Date?
+
+    init(text: String) { self.text = text }
+
+    var readAt: Date? { lock.lock(); defer { lock.unlock() }; return _readAt }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+        item.setString(text, forType: type)
+        lock.lock()
+        if _readAt == nil { _readAt = Date() }
+        lock.unlock()
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {}
+}
+
+/// The key code that types "v" with ⌘ held on the current keyboard layout,
+/// so ⌘V is a paste on AZERTY, Dvorak and the rest. Falls back to 9 (the V
+/// position on US QWERTY).
+enum PasteKey {
+    static let fallback: CGKeyCode = 9
+
+    /// Pure search: the fallback first if it already types "v", then every
+    /// key code. `translate` gives the character a key code types with ⌘.
+    static func keyCode(for character: String = "v", translate: (CGKeyCode) -> String?) -> CGKeyCode {
+        if translate(fallback)?.lowercased() == character { return fallback }
+        for code in CGKeyCode(0)..<CGKeyCode(128) where translate(code)?.lowercased() == character {
+            return code
+        }
+        return fallback
+    }
+
+    @MainActor
+    static func current() -> CGKeyCode {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return fallback
+        }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        return data.withUnsafeBytes { buffer -> CGKeyCode in
+            guard let base = buffer.baseAddress else { return fallback }
+            let layout = base.assumingMemoryBound(to: UCKeyboardLayout.self)
+            return keyCode { code in
+                var deadKeyState: UInt32 = 0
+                var length = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                // ⌘ held: layouts such as "Dvorak - QWERTY ⌘" switch to QWERTY
+                // for shortcuts, and this asks the same question the target
+                // app's menu will.
+                let modifiers = UInt32((cmdKey >> 8) & 0xFF)
+                let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), modifiers,
+                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                            &deadKeyState, chars.count, &length, &chars)
+                guard status == noErr, length > 0 else { return nil }
+                return String(utf16CodeUnits: chars, count: length)
+            }
+        }
+    }
+}

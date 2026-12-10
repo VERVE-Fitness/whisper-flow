@@ -770,6 +770,43 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// The text of the last dictation, for "Paste last dictation again".
+    /// In memory only: never written anywhere, gone when the app quits.
+    @Published private(set) var lastDictationText: String?
+
+    /// The usage row waits for the landed check (it finishes within about
+    /// 0.8 s of the paste) so it can record `paste_check`; the dictation
+    /// itself does not. On not_landed the pill says so, unless a new
+    /// dictation has started.
+    private func logAfterPasteCheck(_ check: Task<PasteCheck.Outcome, Never>?,
+                                    _ write: @escaping @MainActor (String?) -> Void) {
+        guard let check else { write(nil); return }
+        Task { @MainActor [weak self] in
+            let outcome = await check.value
+            write(outcome.rawValue)
+            guard let self, outcome == .notLanded, !self.isRecording, self.currentMode != .window else { return }
+            self.pill.show(.pasteNotLanded)
+        }
+    }
+
+    /// Menu bar: put the last dictation in again, where the cursor is now.
+    func pasteLastDictationAgain() {
+        guard let text = lastDictationText, !isRecording else { return }
+        let trusted = accessibility.isTrusted
+        Task { @MainActor in
+            // Let the menu close and focus settle back on the app first.
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let insertion = await TextInserter.insert(text, accessibilityTrusted: trusted)
+            switch insertion.outcome {
+            case .inserted: pill.show(.inserted)
+            case .copiedOnly, .focusLost: pill.show(.copiedOnly)
+            }
+            if let check = insertion.pasteCheck, await check.value == .notLanded {
+                pill.show(.pasteNotLanded)
+            }
+        }
+    }
+
     /// Ends the recording after the key is released, and returns how long it
     /// waited in ms. Default: the short flush (see ReleaseFlush): keep only
     /// the audio already in flight, at most 100 ms. The hidden setting
@@ -952,12 +989,16 @@ final class AppState: ObservableObject {
                 return
             }
             guard current() else { return }
-            // The leading-space check reads the character before the caret
-            // over Accessibility (capped at 0.5 s). It runs now, alongside the
-            // flush and the decode, instead of in front of the paste.
-            let caretTask: Task<String?, Never>? = (mode != .window && accessibility.isTrusted)
-                ? Task.detached { await TextInserter.characterBeforeCaretBounded() }
+            // Freeze where the text must go: the frontmost app and focused
+            // field at key-up, with the caret character for the leading
+            // space and the field text for the landed check (Accessibility,
+            // capped at 0.5 s, alongside the flush and the decode). The
+            // person's clipboard is saved now too, so the paste does not
+            // wait on it.
+            let targetTask: Task<PasteTarget, Never>? = (mode != .window && accessibility.isTrusted)
+                ? PasteTarget.freeze()
                 : nil
+            let savedClipboard: ClipboardSnapshot? = targetTask != nil ? ClipboardSnapshot.capture() : nil
             let tailMs = await waitAfterRelease()
             guard current() else { return }
             func totalMs() -> Int { Int(Date().timeIntervalSince(stopPressedAt) * 1000) }
@@ -1162,28 +1203,36 @@ final class AppState: ObservableObject {
                 phase = .done
 
                 var insertMs: Int?
+                var check: Task<PasteCheck.Outcome, Never>?
                 if mode != .window {
                     let insertT0 = Date()
-                    let outcome = await TextInserter.insert(snippetText, accessibilityTrusted: accessibility.isTrusted,
-                                                           prefetchedCaret: caretTask)
+                    let insertion = await TextInserter.insert(snippetText, accessibilityTrusted: accessibility.isTrusted,
+                                                              target: targetTask, clipboard: savedClipboard)
                     insertMs = Int(Date().timeIntervalSince(insertT0) * 1000)
-                    switch outcome {
+                    check = insertion.pasteCheck
+                    lastDictationText = snippetText
+                    switch insertion.outcome {
                     case .inserted:
                         pill.show(.inserted)
                         CorrectionLearner.observe(insertedText: snippetText)
-                    case .copiedOnly:
+                    case .copiedOnly, .focusLost:
                         pill.show(.copiedOnly)
                     }
                 }
 
-                UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
-                                rawChars: raw.count, cleanedChars: snippetText.count,
-                                sttMs: sttMs, cleanupMs: 0, cleanupBackend: "snippet",
-                                rawText: raw, cleanedText: snippetText,
-                                sttConfidence: sttConfidence, rms: rms.map(Double.init),
-                                inputDevice: deviceLabel, outcome: "snippet",
-                                sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
-                                extras: extras(path: "snippet"))
+                let snippetExtras = extras(path: "snippet")
+                logAfterPasteCheck(check) { pasteCheck in
+                    var ex = snippetExtras
+                    ex.pasteCheck = pasteCheck
+                    UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
+                                    rawChars: raw.count, cleanedChars: snippetText.count,
+                                    sttMs: sttMs, cleanupMs: 0, cleanupBackend: "snippet",
+                                    rawText: raw, cleanedText: snippetText,
+                                    sttConfidence: sttConfidence, rms: rms.map(Double.init),
+                                    inputDevice: deviceLabel, outcome: "snippet",
+                                    sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
+                                    extras: ex)
+                }
                 return
             }
 
@@ -1233,12 +1282,15 @@ final class AppState: ObservableObject {
             // to be silently mislabeled "inserted" in the log.
             var loggedOutcome = "window"
             var insertMs: Int?
+            var check: Task<PasteCheck.Outcome, Never>?
             if mode != .window {
                 let insertT0 = Date()
-                let outcome = await TextInserter.insert(cleanedText, accessibilityTrusted: accessibility.isTrusted,
-                                                           prefetchedCaret: caretTask)
+                let insertion = await TextInserter.insert(cleanedText, accessibilityTrusted: accessibility.isTrusted,
+                                                          target: targetTask, clipboard: savedClipboard)
                 insertMs = Int(Date().timeIntervalSince(insertT0) * 1000)
-                switch outcome {
+                check = insertion.pasteCheck
+                lastDictationText = cleanedText
+                switch insertion.outcome {
                 case .inserted:
                     pill.show(.inserted)
                     CorrectionLearner.observe(insertedText: cleanedText)
@@ -1246,9 +1298,19 @@ final class AppState: ObservableObject {
                 case .copiedOnly:
                     pill.show(.copiedOnly)
                     loggedOutcome = "copied_only"
+                case .focusLost:
+                    pill.show(.copiedOnly)
+                    loggedOutcome = "copied_focus_moved"
                 }
             }
 
+            var finalExtras = extras(path: cleanResult.path,
+                                     contextTerms: snapshot.map { $0.screenTerms.count },
+                                     namesFixed: cleanResult.namesFixed,
+                                     caretFit: caretFit)
+            let finalOutcome = loggedOutcome
+            logAfterPasteCheck(check) { pasteCheck in
+            finalExtras.pasteCheck = pasteCheck
             UsageLog.append(mode: mode.rawValue,
                             audioSeconds: audioSeconds,
                             rawChars: raw.count,
@@ -1261,12 +1323,10 @@ final class AppState: ObservableObject {
                             sttConfidence: sttConfidence,
                             rms: rms.map(Double.init),
                             inputDevice: deviceLabel,
-                            outcome: loggedOutcome,
+                            outcome: finalOutcome,
                             sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
-                            extras: extras(path: cleanResult.path,
-                                           contextTerms: snapshot.map { $0.screenTerms.count },
-                                           namesFixed: cleanResult.namesFixed,
-                                           caretFit: caretFit))
+                            extras: finalExtras)
+            }
             trace("inserted")
             // One stat per dictation, so a log that has outgrown its 5 MB
             // budget is rotated during a long-running session and not only at
