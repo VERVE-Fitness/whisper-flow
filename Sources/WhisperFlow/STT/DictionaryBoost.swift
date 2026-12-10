@@ -136,6 +136,11 @@ struct BoostTuning: Equatable, Sendable {
     static let marginSeconds: Double = 0.5
     /// How long the final pass waits for boosting once the batch text is in.
     static let rescoreTimeout: Double = 0.4
+    /// Clips longer than this run unboosted. Measured 10 Dec 2026 on the
+    /// M5 Max: boosting adds about 70 to 90 ms up to 14 s of audio, about
+    /// 200 ms at 20 s and 370 ms at 30 s, where it starts to hit the bound
+    /// above and the wait is thrown away.
+    static let maxAudioSeconds: Double = 15
 
     static let standard = BoostTuning()
 

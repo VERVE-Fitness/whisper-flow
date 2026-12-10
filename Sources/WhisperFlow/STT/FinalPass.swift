@@ -63,7 +63,7 @@ enum FinalPass {
     ///
     /// With a `booster`, the transcript is then rescored against the user's
     /// dictionary words, inside the same overall timeout, with its own
-    /// 400 ms bound. If boosting is slow, fails or changes nothing, the
+    /// 400 ms bound, for clips up to 15 s. If boosting is slow, fails or changes nothing, the
     /// plain batch text stands: boosting can never lose a dictation.
     static func decode(samples: [Float], backend: TranscriptionBackend,
                        booster: BoostRescorer? = nil,
@@ -71,6 +71,9 @@ enum FinalPass {
                        boostTimeout: Double = BoostTuning.rescoreTimeout) async throws -> Output {
         let input = padded(samples)
         nonisolated(unsafe) let backend = backend
+        // Long clips run plain: past this length boosting costs more than it gives.
+        let tooLong = Double(samples.count) / AudioCapture.targetSampleRate > BoostTuning.maxAudioSeconds
+        let booster = tooLong ? nil : booster
         return try await withHardTimeout(seconds: timeout) {
             guard let booster else {
                 let r = try await backend.transcribeFileWithConfidence(samples: input)

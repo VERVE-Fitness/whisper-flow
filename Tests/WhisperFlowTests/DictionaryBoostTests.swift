@@ -181,6 +181,16 @@ final class BoostedFinalPassTests: XCTestCase {
         XCTAssertEqual(out.boostReplacements, 1)
     }
 
+    func testLongClipsRunUnboosted() async throws {
+        let backend = TimedBackend(text: "the tory quote", timings: oneTiming)
+        let booster = StubBooster(change: BoostChange(text: "the Tori quote", replacements: 1))
+        let long = [Float](repeating: 0.1, count: Int(AudioCapture.targetSampleRate * (BoostTuning.maxAudioSeconds + 1)))
+        let out = try await FinalPass.decode(samples: long, backend: backend, booster: booster)
+        XCTAssertEqual(out.text, "the tory quote")
+        XCTAssertFalse(out.boosted)
+        XCTAssertNil(out.boostMs)
+    }
+
     func testNoChangeKeepsTheBatchText() async throws {
         let backend = TimedBackend(text: "plain words", timings: oneTiming)
         let out = try await FinalPass.decode(samples: samples, backend: backend, booster: StubBooster())
