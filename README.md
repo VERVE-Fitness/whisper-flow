@@ -59,8 +59,9 @@ Whisper Flow is a menu-bar accessory app (`LSUIElement`) — it never shows a Do
 
 - **GUI:** `open WhisperFlow.app`. Use the menu to check status, pick a microphone, open the transcript window, grant Accessibility, copy diagnostics, or quit.
 - **Dictation, three ways:**
-  - **Push-to-talk:** hold **Right Option**, speak, release to stop. (Left Option is untouched — still safe for special characters.)
-  - **Hands-free:** **⌘ + Right Option** to start; any key finishes, esc cancels.
+  - **Push-to-talk:** hold the dictation key (**Right Option** unless you change it in Settings > Dictation), speak, release to stop. The other Option key is untouched, still safe for special characters. Pressed together with any other key, it does not count.
+  - **Toggle or Both:** Settings > Dictation > Press style. Toggle: press once to start, again to finish. Both: a press under 400 ms toggles, a longer one is hold to talk. Escape cancels in every style.
+  - **Hands-free:** **⌘ + the dictation key** to start (Hold and Both, every key but Right Command); any key finishes, esc cancels.
   - **Window button:** open the transcript window from the menu and use Record/Stop — text stays in the window instead of being inserted.
 - **CLI modes (no GUI):**
 
@@ -68,8 +69,11 @@ Whisper Flow is a menu-bar accessory app (`LSUIElement`) — it never shows a Do
 WhisperFlow.app/Contents/MacOS/WhisperFlow --transcribe-file /path/to/audio.wav [--raw-only]
 WhisperFlow.app/Contents/MacOS/WhisperFlow --simulate-streaming /path/to/audio.wav
 WhisperFlow.app/Contents/MacOS/WhisperFlow --list-input-devices
-WhisperFlow.app/Contents/MacOS/WhisperFlow --capture-test 6 [--input builtin|default|<device uid>] [--no-stt]
+WhisperFlow.app/Contents/MacOS/WhisperFlow --capture-test 6 [--input builtin|default|<device uid>] [--no-stt] [--fresh]
+WhisperFlow.app/Contents/MacOS/WhisperFlow --dictation-bench /path/to/clip.wav [--runs 5] [--old]
 ```
+
+`--dictation-bench` times the decode after release on a recorded clip with the same `FinalPass.decode` the app calls, and prints milliseconds and word counts per run and the median, never the text. `--old` times the sequence before December 2026 (600 ms pad, `finishStream`, then the batch re-check), after feeding the clip through a streaming session at real-time pace.
 
 `--capture-test` records through the same `AudioCapture` path a live dictation uses and prints buffer counts once a second, so you can switch the system input device mid-run (`SwitchAudioSource -t input -s "BlackHole 2ch"`) and watch it keep going.
 
@@ -94,9 +98,12 @@ The app is signed with an Apple Development certificate, not Developer ID, and i
 
 ## Hotkeys and insertion
 
-- **Push-to-talk (Right Option, keyCode 61):** watched via both a global and a local `NSEvent` flagsChanged monitor, so it also fires when Whisper Flow's own UI has focus. Holds shorter than 150 ms are treated as accidental taps and ignored. The mic stays open after release so the last word isn't clipped: until it has been quiet for 200 ms, never less than 120 ms and never more than 400 ms (`STT/ReleaseTail.swift`; 400 ms flat when there is no mic level to go on). See **Phrases and the last two seconds** below.
-- **Hands-free (⌘ + Right Option):** a CGEvent tap swallows the finishing key press.
-- **Insertion:** on stop, the cleaned text is placed on the general pasteboard, a synthetic ⌘V is posted to the system HID event tap, and the previous clipboard contents are restored ~0.3 s later. The app never activates itself, so the target app keeps focus throughout. A floating, non-activating status pill shows Listening → Cleaning → Inserted (or "Didn't catch that" / "Didn't work: …").
+- **The dictation key (December 2026):** Right Option (key code 61) by default; Left Option (58), Right Command (54), Right Control (62) or Fn (63) in Settings > Dictation, stored as `dictationKey`. Each is matched by key code and its side-specific modifier bit. Watched via both a global and a local `NSEvent` flagsChanged monitor, so it also fires when Whisper Flow's own UI has focus. The behaviour is the pure state machine in `Input/PressMachine.swift`, style stored as `pressStyle` (`hold`, `toggle`, `both`).
+- **Start at once:** the microphone starts on key-down from an engine kept prepared between dictations (built, device pinned, tap installed, `prepare()` called, not started, so the mic indicator stays off while idle), and the streaming session for the next dictation is built in the background after each one. A release inside 150 ms throws the audio away with no pill, no sound and no usage row; the pill and a quiet start tick appear only once the press has lasted 150 ms and audio is flowing.
+- **Pressed alone only:** a global and a local `NSEvent` keyDown monitor watch for any other key while the dictation key is down. If one goes down, the dictation is dropped silently and that key passes through untouched (monitors cannot swallow it). Escape cancels in every style.
+- **Release:** the mic closes after a short flush: the next tap buffer or 100 ms, whichever is first (`ReleaseFlush` in `STT/FinalPass.swift`). The old wait-for-quiet tail (`STT/ReleaseTail.swift`, 120 to 400 ms) is still there behind `defaults write com.niallwogan.whisperflow releaseTailMode quiet`. A soft pop plays the instant the key is let go.
+- **Hands-free (⌘ + the dictation key):** a CGEvent tap swallows the finishing key press. Not for Right Command, which is ⌘ itself; use Toggle there.
+- **Insertion (December 2026):** the target app and focused field are frozen at key-up. Before the paste, if focus has moved, it is put back (raise the window, focus the field, 3 tries 25 ms apart, then activating the app); if that fails nothing is pasted anywhere and the pill says "Copied. Paste with ⌘V". The text goes on the pasteboard as one item marked `org.nspasteboard.TransientType` and `ConcealedType`, supplied lazily so the app sees when the target reads it, and ⌘V is posted with the key code that types V on the current keyboard layout. Every item and type previously on the clipboard is put back 500 ms after the target's read, or after 1 s if no read is seen, unless something new was copied in between. The field is read again at 150 ms and 500 ms (in memory only) to check the paste landed; if it did not, the text stays on the clipboard and the pill says "Didn't paste. Press ⌘V". The menu has **Paste last dictation again** (kept in memory only). The app never activates itself. A floating, non-activating status pill shows Listening (with a level meter) → Working (only if nothing is pasted within 250 ms) → Inserted (or "Didn't catch that" / "Didn't work: …").
 - **Watchdog:** if a stop is still in "Cleaning…" after 15 s, the state machine is reset so the next dictation works, and the pill says so. See **Reliability: the stop pipeline** below for the per-stage timeouts that should catch a stall long before it gets that far.
 
 ## Cleanup backends
@@ -342,7 +349,11 @@ The phrase list also joins the dictionary hints the LLM sees. At Stop, every mee
 
 **How it watches (December 2026).** After an insert the learner reads the focused field off the main thread with short timeouts (value, then text-for-range up to 20,000 characters, then `AXManualAccessibility` once per app for Chrome and Electron apps). It takes a baseline (every 150 ms for up to 1.5 s, until our text shows up), then looks every 1.5 s for up to 60 s, stopping early when the field goes away, can't be read, shrinks by half or loses focus. Each separate edit near our text is judged on its own, so one good fix is learned even if something else nearby was rewritten. A learned word also goes into the dictionary, and the pill says "Learned: <word>" when it is free. Each watch writes one line to stderr with the app, the result code and counts, never the text.
 
-### The missing last two seconds
+### One decode after release (December 2026)
+
+The final text is now ONE batch pass over the whole clip (`STT/FinalPass.swift`): 250 ms of silence in front, clips under 1 s padded to 1 s, an 8 s hard timeout. The streaming session only drives the live words on the pill; it is not padded or finished on this path. If the batch pass fails or times out, the last streaming partial is used; if there is none, "Didn't catch that". Clips over 120 s keep the streaming final described below. The batch word floor still applies against the partial. stderr logs `[stt] final text from batch: N words (partial had M)`, counts only.
+
+### The missing last two seconds (before December 2026; now clips over 120 s only)
 
 The sliding-window decoder commits words a window at a time, so the tail of a dictation can still be volatile when the key is released and never gets committed. Three changes together, with the judgement calls kept pure in `STT/TranscriptChoice.swift`:
 
@@ -395,9 +406,9 @@ There have never been any crash reports. The "crashes" were hangs: the pill sat 
 | Streaming session bring-up | — | awaited; it is the model load, and a stop that lands during it must wait |
 | `capture.stop()` | non-blocking | returns at once; the engine teardown goes to the engine queue |
 | `capture.stopAndWait` | 2 s | carries on; the engine is leaked rather than the UI |
-| Capture drain (`feed.value`) | 3 s | the silence guard and batch re-check are skipped; the transcript is unaffected |
-| Silence pad + `finishStream` | 8 s | falls back to the streaming partial the pill is already showing, and `resetStream()` throws the stuck manager away so the *next* dictation is clean |
-| Batch re-check | existing | the streaming text stands |
+| Capture drain (`feed.value`) | 3 s | falls back to the streaming final (pad + `finishStream`) |
+| Final batch pass | 8 s | the last streaming partial stands; none at all reads "speech engine stalled" |
+| Silence pad + `finishStream` (clips over 120 s) | 8 s | falls back to the streaming partial the pill is already showing, and `resetStream()` throws the stuck manager away so the *next* dictation is clean |
 | Cleanup (LLM) | existing | falls back to the raw transcript |
 | Whole stop, backstop | 15 s | state machine reset, mic closed, stream reset, pill says "took too long, try again" |
 
@@ -410,7 +421,7 @@ Accessibility reads are bounded twice over: `AXUIElementSetMessagingTimeout(elem
 ## Telemetry and diagnostics
 
 Each dictation appends one JSONL line to `~/Library/Application Support/WhisperFlow/usage.jsonl`:
-`{ts, mode, audio_seconds, raw_chars, cleaned_chars, stt_ms, cleanup_ms, cleanup_backend, raw_text, cleaned_text, input_device, stt_confidence, rms, outcome, stt_finish_ms, batch_ms, insert_ms, total_ms, tail_ms, cleanup_path, app, app_kind, context_terms, names_fixed, caret_fit}` (the last eight since December 2026, left out when not known). `total_ms` is key release to the row being written; `tail_ms` is how long the mic stayed open after release; `app` is the frontmost app's bundle id and `app_kind` its type (email, chat, code, terminal, browser, document, other); `context_terms` and `names_fixed` are counts only. Local file only. `stt_ms` is stop-press to final text; `stt_finish_ms`, `batch_ms` and `insert_ms` are the individual stages inside it. `input_device` reads `A → B` when the capture switched away from a silent device.
+`{ts, mode, audio_seconds, raw_chars, cleaned_chars, stt_ms, cleanup_ms, cleanup_backend, raw_text, cleaned_text, input_device, stt_confidence, rms, outcome, stt_finish_ms, batch_ms, insert_ms, total_ms, tail_ms, cleanup_path, app, app_kind, context_terms, names_fixed, caret_fit, start_ms, decode_ms, paste_check, key, press_style}` (the last thirteen since December 2026, left out when not known). `total_ms` is key release to the paste being posted; `start_ms` is key-down to the first buffer of audio; `decode_ms` is the final batch pass alone; `paste_check` is `landed`, `not_landed` or `unknown`; `key` and `press_style` are the dictation key and style; `tail_ms` is how long the mic stayed open after release; `app` is the frontmost app's bundle id and `app_kind` its type (email, chat, code, terminal, browser, document, other); `context_terms` and `names_fixed` are counts only. Local file only. `stt_ms` is stop-press to final text; `stt_finish_ms`, `batch_ms` and `insert_ms` are the individual stages inside it. `input_device` reads `A → B` when the capture switched away from a silent device.
 
 **`app.log`.** The app used to write no log of its own — every `[capture]`/`[stop]`/`[stt]` note went to stderr, which goes nowhere when the app is launched from Finder. `fd 2` is now redirected to `~/Library/Application Support/WhisperFlow/app.log` at launch (append mode, last 5 MB kept, rotated to `app.log.1`). The CLI harness modes (`--transcribe-file`, `--capture-test`, …) are **not** redirected: their output belongs in the terminal. The stop pipeline writes one line per stage:
 
