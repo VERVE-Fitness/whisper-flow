@@ -419,6 +419,10 @@ final class AppState: ObservableObject {
             guard self.isRecording, self.currentMode == .hotkey else { return }
             self.stopRecording()
         }
+        hotkeys.onHandsFree = { [weak self] in
+            guard let self, self.isRecording, self.listeningShown, self.currentMode == .hotkey else { return }
+            self.pill.update(.listening(partial: self.rawTranscript, handsFree: true))
+        }
         hotkeys.onCancel = { [weak self] in
             guard let self else { return }
             guard self.isRecording, self.currentMode == .hotkey else { return }
@@ -604,7 +608,8 @@ final class AppState: ObservableObject {
                     guard let self, self.dictationToken == token else { return }
                     self.rawTranscript = partial.displayText
                     if self.currentMode != .window, self.listeningShown {
-                        self.pill.update(.listening(partial: partial.displayText))
+                        self.pill.update(.listening(partial: partial.displayText,
+                                                    handsFree: self.hotkeys.isHandsFree))
                     }
                     self.prepareModelIfNeeded(for: partial.displayText)
                 }
@@ -682,7 +687,9 @@ final class AppState: ObservableObject {
         guard isRecording, isConfirmed, firstAudioAt != nil, !listeningShown else { return }
         listeningShown = true
         if currentMode != .window {
-            pill.show(.listening(partial: rawTranscript))
+            DictationSounds.playStart()
+            pill.show(.listening(partial: rawTranscript, handsFree: hotkeys.isHandsFree))
+            pill.startLevelMeter { [capture] in capture.currentLevel }
         }
     }
 
@@ -799,6 +806,12 @@ final class AppState: ObservableObject {
         guard isRecording else { return }
         isStopping = true
         phase = .cleaning
+        // The pop goes the instant the key is let go, before any decoding,
+        // and the bars stop: the mic is about to close.
+        if currentMode != .window {
+            if listeningShown { DictationSounds.playStop() }
+            pill.stopLevelMeter()
+        }
         // Fire and forget, alongside the cleanup: the phrase list and the
         // voice profiles are refreshed at every Stop so an edit made on the
         // settings page this morning is live this afternoon, with no relaunch
@@ -844,12 +857,17 @@ final class AppState: ObservableObject {
         let keyDownAt = recordStart
         let token = dictationToken
 
-        if mode != .window {
-            pill.update(.cleaning)
-        }
-
         let generation = UUID()
         stopGeneration = generation
+        // Most dictations are typed well inside 250 ms of the release, so the
+        // pill keeps the last words up and only says "Working…" if the text
+        // is not in by then.
+        if mode != .window {
+            DispatchQueue.main.asyncAfter(deadline: .now() + PillTiming.workingAfter) { [weak self] in
+                guard let self, self.stopGeneration == generation, self.phase == .cleaning else { return }
+                self.pill.show(.cleaning)
+            }
+        }
         // Short, stable handle for this dictation so the six stage lines in
         // app.log can be read as one run.
         let dictationID = String(generation.uuidString.prefix(8))

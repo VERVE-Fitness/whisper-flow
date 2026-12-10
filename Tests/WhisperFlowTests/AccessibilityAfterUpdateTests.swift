@@ -59,6 +59,6 @@ final class AccessibilityAfterUpdateTests: XCTestCase {
         XCTAssertFalse(PillState.accessibilityAfterUpdate.isFailure)
         XCTAssertEqual(PillState.accessibilityAfterUpdate.autoHideSeconds, 8.0)
         XCTAssertEqual(PillState.failed("x").autoHideSeconds, 3.5)
-        XCTAssertEqual(PillState.inserted.autoHideSeconds, 1.0)
+        XCTAssertEqual(PillState.inserted.autoHideSeconds, 0.3)
     }
 }

@@ -52,6 +52,14 @@ struct DictationSettingsView: View {
                 .padding(.top, 4)
             }
 
+            SettingsBlock(title: "Sounds",
+                          caption: "A quiet tick when the microphone is listening and a soft pop the moment you let go, so you know without looking.") {
+                Toggle("Sounds", isOn: Binding(
+                    get: { DictationSounds.isEnabled() },
+                    set: { DictationSounds.setEnabled($0) }
+                ))
+            }
+
             SettingsBlock(title: "Learning and startup") {
                 Toggle("Auto-learn corrections", isOn: Binding(
                     get: { CorrectionLearner.isEnabled },

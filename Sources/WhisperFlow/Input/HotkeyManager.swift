@@ -50,6 +50,12 @@ final class HotkeyManager {
     var onFinish: (() -> Void)?
     /// Called when a hands-free dictation is discarded via Escape.
     var onCancel: (() -> Void)?
+    /// A dictation became hands-free (⌘ joined), so the pill's hint changes.
+    var onHandsFree: (() -> Void)?
+
+    /// True while the current dictation ends on a key press rather than on
+    /// release.
+    var isHandsFree: Bool { state == .recordingHandsFree }
 
     private enum State {
         case idle
@@ -202,6 +208,7 @@ final class HotkeyManager {
             hkLog.info("upgrading push-to-talk -> hands-free mid-dictation")
             state = .recordingHandsFree
             setupEventTap()
+            onHandsFree?()
         case .idle, .recordingHandsFree:
             break
         }
