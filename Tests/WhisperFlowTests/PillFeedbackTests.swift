@@ -4,13 +4,15 @@ import AppKit
 
 final class PillFeedbackTests: XCTestCase {
     func testHoldStyleDoesNotPromiseAnyKeyFinishes() {
-        XCTAssertEqual(PillState.listeningHint(handsFree: false), "Listening…")
-        XCTAssertTrue(PillState.listeningHint(handsFree: true).contains("any key finishes"))
-        XCTAssertTrue(PillState.listeningHint(handsFree: true).contains("esc cancels"))
-        for hint in [PillState.listeningHint(handsFree: true), PillState.listeningHint(handsFree: false)] {
+        XCTAssertEqual(PillState.listeningHint(.release), "Listening…")
+        XCTAssertTrue(PillState.listeningHint(.anyKey).contains("any key finishes"))
+        XCTAssertTrue(PillState.listeningHint(.anyKey).contains("esc cancels"))
+        XCTAssertEqual(PillState.listeningHint(.pressAgain(keyName: "Fn")), "Listening… press Fn to finish, esc cancels")
+        XCTAssertFalse(PillState.listeningHint(.pressAgain(keyName: "Fn")).contains("any key"))
+        for hint in [ListeningEnd.release, .anyKey, .pressAgain(keyName: "Right Option")].map(PillState.listeningHint) {
             XCTAssertFalse(hint.contains("\u{2014}") || hint.contains("\u{2013}"), "no dashes in UI text")
         }
-        XCTAssertEqual(PillState.listening(partial: ""), PillState.listening(partial: "", handsFree: false))
+        XCTAssertEqual(PillState.listening(partial: ""), PillState.listening(partial: "", ending: .release))
     }
 
     func testPillLeavesQuicklyAfterAPasteAndKeepsFailureTiming() {

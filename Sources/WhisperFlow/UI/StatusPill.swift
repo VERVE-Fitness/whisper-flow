@@ -4,10 +4,9 @@ import AppKit
 /// State the floating status pill renders. Only shown for hotkey/toggle
 /// dictations (window-button dictations use the M1 in-window flow instead).
 enum PillState: Equatable {
-    /// `handsFree` decides the hint under an empty partial: only a hands-free
-    /// dictation is finished by any key and cancelled by escape in the
-    /// way the hint describes.
-    case listening(partial: String, handsFree: Bool = false)
+    /// `ending` decides the hint under an empty partial: only a hands-free
+    /// dictation is finished by any key, so only it says so.
+    case listening(partial: String, ending: ListeningEnd = .release)
     /// The key is up and the text is not in yet. Only shown when the paste
     /// has not happened within 250 ms of the release (see AppState).
     case cleaning
@@ -85,8 +84,8 @@ enum PillState: Equatable {
     }
 
     /// The hint shown while listening, before any words have come in.
-    static func listeningHint(handsFree: Bool) -> String {
-        handsFree ? "Listening… any key finishes, esc cancels" : "Listening…"
+    static func listeningHint(_ ending: ListeningEnd) -> String {
+        ending.hint
     }
 }
 
@@ -150,13 +149,13 @@ private struct PillContentView: View {
     var body: some View {
         HStack(spacing: 8) {
             switch state {
-            case .listening(let partial, let handsFree):
+            case .listening(let partial, let ending):
                 Circle()
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
                 LevelBars(model: levels)
                 Text(partial.isEmpty
-                     ? PillState.listeningHint(handsFree: handsFree)
+                     ? PillState.listeningHint(ending)
                      : "Listening… \(trailing(partial, 60))")
                     .lineLimit(1)
             case .cleaning:

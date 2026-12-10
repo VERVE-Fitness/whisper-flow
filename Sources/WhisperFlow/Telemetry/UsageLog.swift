@@ -62,6 +62,10 @@ enum UsageLog {
         let decode_ms: Int?
         /// Did the paste land: landed, not_landed or unknown.
         let paste_check: String?
+        /// The dictation key (right_option, left_option, right_command,
+        /// right_control, fn) and press style (hold, toggle, both).
+        let key: String?
+        let press_style: String?
     }
 
     /// The December 2026 additions, grouped so call sites can fill in what
@@ -78,6 +82,8 @@ enum UsageLog {
         var startMs: Int?
         var decodeMs: Int?
         var pasteCheck: String?
+        var key: String?
+        var pressStyle: String?
     }
 
     static var logURL: URL {
@@ -152,7 +158,8 @@ enum UsageLog {
                           app: extras.app, app_kind: extras.appKind, context_terms: extras.contextTerms,
                           names_fixed: extras.namesFixed, caret_fit: extras.caretFit,
                           start_ms: extras.startMs, decode_ms: extras.decodeMs,
-                          paste_check: extras.pasteCheck)
+                          paste_check: extras.pasteCheck,
+                          key: extras.key, press_style: extras.pressStyle)
         return entry
     }
 

@@ -8,6 +8,10 @@ struct MenuBarContent: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var accessibility: AccessibilityPermission
     @ObservedObject var meetings: MeetingRecorder
+    @AppStorage(DictationKey.defaultsKey) private var dictationKeyRaw = DictationKey.rightOption.rawValue
+    @AppStorage(PressStyle.defaultsKey) private var pressStyleRaw = PressStyle.hold.rawValue
+    private var dictationKey: DictationKey { DictationKey(rawValue: dictationKeyRaw) ?? .rightOption }
+    private var pressStyle: PressStyle { PressStyle(rawValue: pressStyleRaw) ?? .hold }
     var openTranscriptWindow: () -> Void
     var openMeetingWindow: () -> Void
     var openSettingsWindow: () -> Void
@@ -148,10 +152,10 @@ struct MenuBarContent: View {
 
         Divider()
 
-        Text("Hold Right ⌥: talk while held, stop on release")
-            .foregroundStyle(.secondary)
-        Text("⌘ + Right ⌥: hands-free. Any key finishes, esc cancels")
-            .foregroundStyle(.secondary)
+        ForEach(Array(KeyHelp.lines(key: dictationKey, style: pressStyle).prefix(2).enumerated()), id: \.offset) { _, line in
+            Text("\(line.title): \(line.detail)")
+                .foregroundStyle(.secondary)
+        }
 
         Divider()
 

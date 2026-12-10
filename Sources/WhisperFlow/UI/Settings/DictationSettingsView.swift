@@ -9,6 +9,8 @@ struct DictationSettingsView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var accessibility: AccessibilityPermission
     @ObservedObject var model: SettingsModel
+    @State private var dictationKey = DictationKey.current()
+    @State private var pressStyle = PressStyle.current()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -34,11 +36,38 @@ struct DictationSettingsView: View {
             }
 
             SettingsBlock(title: "Keys",
-                          caption: "Hotkeys are fixed for now. They need Accessibility, which is why the app asks for it on the first launch after an update.") {
-                VStack(alignment: .leading, spacing: 6) {
-                    keyRow("Hold Right Option", "Talk while you hold it. Let go and the text is typed where the cursor is.")
-                    keyRow("Command and Right Option", "Hands free. Any key finishes it, escape throws it away.")
+                          caption: "The keys need Accessibility, which is why the app asks for it on the first launch after an update. Escape throws a dictation away in every style.") {
+                Picker("Dictation key", selection: $dictationKey) {
+                    ForEach(DictationKey.allCases) { key in
+                        Text(key.displayName).tag(key)
+                    }
                 }
+                .frame(maxWidth: 320, alignment: .leading)
+                .onChange(of: dictationKey) { _, value in
+                    UserDefaults.standard.set(value.rawValue, forKey: DictationKey.defaultsKey)
+                }
+                Picker("Press style", selection: $pressStyle) {
+                    ForEach(PressStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 320, alignment: .leading)
+                .onChange(of: pressStyle) { _, value in
+                    UserDefaults.standard.set(value.rawValue, forKey: PressStyle.defaultsKey)
+                }
+                if dictationKey == .fn {
+                    Text("If pressing Fn opens the emoji picker or starts Apple dictation, set \"Press fn key to\" to \"Do Nothing\" in System Settings, Keyboard.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(KeyHelp.lines(key: dictationKey, style: pressStyle).enumerated()), id: \.offset) { _, line in
+                        keyRow(line.title, line.detail)
+                    }
+                }
+                .padding(.top, 4)
                 HStack(spacing: 8) {
                     Image(systemName: accessibility.isTrusted ? "checkmark.circle" : "exclamationmark.triangle")
                     if accessibility.isTrusted {

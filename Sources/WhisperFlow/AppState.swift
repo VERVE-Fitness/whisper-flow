@@ -403,7 +403,14 @@ final class AppState: ObservableObject {
             }
 
         hotkeys.onPress = { [weak self] in
-            guard let self, self.accessibility.isTrusted, self.canRecord else { return }
+            guard let self else { return }
+            guard self.accessibility.isTrusted, self.canRecord else {
+                // Not starting: put the key machine back to idle so the next
+                // press (Toggle, Both) is a fresh start, not a "finish" of
+                // nothing.
+                self.hotkeys.reset()
+                return
+            }
             self.beginDictation(mode: .hotkey, confirmed: false)
         }
         hotkeys.onStart = { [weak self] in
@@ -421,7 +428,7 @@ final class AppState: ObservableObject {
         }
         hotkeys.onHandsFree = { [weak self] in
             guard let self, self.isRecording, self.listeningShown, self.currentMode == .hotkey else { return }
-            self.pill.update(.listening(partial: self.rawTranscript, handsFree: true))
+            self.pill.update(.listening(partial: self.rawTranscript, ending: self.listeningEnd))
         }
         hotkeys.onCancel = { [weak self] in
             guard let self else { return }
@@ -609,7 +616,7 @@ final class AppState: ObservableObject {
                     self.rawTranscript = partial.displayText
                     if self.currentMode != .window, self.listeningShown {
                         self.pill.update(.listening(partial: partial.displayText,
-                                                    handsFree: self.hotkeys.isHandsFree))
+                                                    ending: self.listeningEnd))
                     }
                     self.prepareModelIfNeeded(for: partial.displayText)
                 }
@@ -688,7 +695,7 @@ final class AppState: ObservableObject {
         listeningShown = true
         if currentMode != .window {
             DictationSounds.playStart()
-            pill.show(.listening(partial: rawTranscript, handsFree: hotkeys.isHandsFree))
+            pill.show(.listening(partial: rawTranscript, ending: listeningEnd))
             pill.startLevelMeter { [capture] in capture.currentLevel }
         }
     }
@@ -768,6 +775,11 @@ final class AppState: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: UInt64(ReleaseTail.pollMs) * 1_000_000)
         }
+    }
+
+    /// What the listening pill tells the person about finishing.
+    private var listeningEnd: ListeningEnd {
+        currentMode == .hotkey ? hotkeys.listeningEnd : .release
     }
 
     /// The text of the last dictation, for "Paste last dictation again".
@@ -1005,13 +1017,16 @@ final class AppState: ObservableObject {
             let appKind = AppKind.from(bundleID: appBundleID).rawValue
             let startMs = DictationTiming.startMs(keyDownAt: keyDownAt, firstBufferAt: capture.firstBufferAt)
             var decodeMs: Int?
+            let usedKey = mode == .hotkey ? hotkeys.currentKey.rawValue : nil
+            let usedStyle = mode == .hotkey ? hotkeys.currentStyle.rawValue : nil
             /// What every usage row from here on knows, whatever its outcome.
             func extras(path: String? = nil, contextTerms: Int? = nil, namesFixed: Int? = nil,
                         caretFit: String? = nil) -> UsageLog.Extras {
                 UsageLog.Extras(totalMs: totalMs(), tailMs: tailMs, cleanupPath: path,
                                 app: appBundleID, appKind: appKind, contextTerms: contextTerms,
                                 namesFixed: namesFixed, caretFit: caretFit,
-                                startMs: startMs, decodeMs: decodeMs)
+                                startMs: startMs, decodeMs: decodeMs,
+                                key: usedKey, pressStyle: usedStyle)
             }
             let audioSeconds = capture.capturedSeconds
             let deviceName = capture.activeDevice?.name ?? "?"
