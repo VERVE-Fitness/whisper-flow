@@ -66,6 +66,10 @@ enum UsageLog {
         /// right_control, fn) and press style (hold, toggle, both).
         let key: String?
         let press_style: String?
+        /// Was the final pass rescored against the dictionary words, and
+        /// how long that added (ms). Numbers only, never the words.
+        let boosted: Bool?
+        let boost_ms: Int?
     }
 
     /// The December 2026 additions, grouped so call sites can fill in what
@@ -84,6 +88,8 @@ enum UsageLog {
         var pasteCheck: String?
         var key: String?
         var pressStyle: String?
+        var boosted: Bool?
+        var boostMs: Int?
     }
 
     static var logURL: URL {
@@ -159,7 +165,8 @@ enum UsageLog {
                           names_fixed: extras.namesFixed, caret_fit: extras.caretFit,
                           start_ms: extras.startMs, decode_ms: extras.decodeMs,
                           paste_check: extras.pasteCheck,
-                          key: extras.key, press_style: extras.pressStyle)
+                          key: extras.key, press_style: extras.pressStyle,
+                          boosted: extras.boosted, boost_ms: extras.boostMs)
         return entry
     }
 

@@ -18,6 +18,11 @@ struct MainView: View {
                     .frame(width: 10, height: 10)
                 Text(state.phase.label)
                     .font(.headline)
+                if case .idle = state.phase, let boost = state.boostStatus {
+                    Text(boost)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text("cleanup: \(state.cleanupBackendName)")
                     .font(.caption)

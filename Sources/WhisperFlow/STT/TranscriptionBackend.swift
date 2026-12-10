@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 
 /// A partial (in-progress) transcription update emitted during streaming.
@@ -64,4 +65,16 @@ protocol TranscriptionBackend: AnyObject {
     /// full-clip batch path). Confidence scale is backend-defined; FluidAudio's
     /// Parakeet ranges ~0.1 (empty/near-silent) to 1.0 (fully confident).
     func transcribeFileWithConfidence(samples: [Float]) async throws -> (text: String, confidence: Float)
+
+    /// The batch pass with per-token timings (for dictionary boosting),
+    /// on the same clock as `samples`. Backends without timings return an
+    /// empty list, which turns boosting off for that pass.
+    func transcribeWithTimings(samples: [Float]) async throws -> (text: String, confidence: Float, timings: [TokenTiming])
+}
+
+extension TranscriptionBackend {
+    func transcribeWithTimings(samples: [Float]) async throws -> (text: String, confidence: Float, timings: [TokenTiming]) {
+        let r = try await transcribeFileWithConfidence(samples: samples)
+        return (r.text, r.confidence, [])
+    }
 }

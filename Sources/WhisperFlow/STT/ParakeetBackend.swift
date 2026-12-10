@@ -196,6 +196,15 @@ final class ParakeetBackend: TranscriptionBackend, @unchecked Sendable {
         return (result.text, result.confidence)
     }
 
+    /// The same batch pass, keeping FluidAudio's token timings (same clock
+    /// as `samples`: time zero is the first sample), for dictionary boosting.
+    func transcribeWithTimings(samples: [Float]) async throws -> (text: String, confidence: Float, timings: [TokenTiming]) {
+        guard let manager = batchManager else { throw TranscriptionError.notPrepared }
+        var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        let result = try await manager.transcribe(samples, decoderState: &decoderState)
+        return (result.text, result.confidence, result.tokenTimings ?? [])
+    }
+
     /// Long-form batch transcription straight from a WAV on disk (memory-
     /// mapped and chunked inside FluidAudio, so an hour-long track is fine).
     /// Returns the text plus per-token timings when the library provides

@@ -43,15 +43,56 @@ enum FinalPass {
         audioSeconds <= maximumSeconds
     }
 
+    struct Output: Equatable {
+        let text: String
+        let confidence: Float
+        /// The boosting step ran to the end inside its own bound (whether or
+        /// not it changed a word).
+        let boosted: Bool
+        /// What boosting added after the batch text was ready: the wait for
+        /// the CTC pass (started with the decode) plus the rescoring. Nil
+        /// when boosting did not run.
+        let boostMs: Int?
+        /// Words FluidAudio replaced with a dictionary term.
+        let boostReplacements: Int
+    }
+
     /// The batch pass, bounded by a timeout the decoder cannot defeat
     /// (`withHardTimeout`, not the structured `withTimeout`: Core ML does not
     /// check for cancellation). Throws `CleanupError.timedOut` on timeout.
+    ///
+    /// With a `booster`, the transcript is then rescored against the user's
+    /// dictionary words, inside the same overall timeout, with its own
+    /// 400 ms bound. If boosting is slow, fails or changes nothing, the
+    /// plain batch text stands: boosting can never lose a dictation.
     static func decode(samples: [Float], backend: TranscriptionBackend,
-                       timeout: Double = timeoutSeconds) async throws -> (text: String, confidence: Float) {
+                       booster: BoostRescorer? = nil,
+                       timeout: Double = timeoutSeconds,
+                       boostTimeout: Double = BoostTuning.rescoreTimeout) async throws -> Output {
         let input = padded(samples)
         nonisolated(unsafe) let backend = backend
         return try await withHardTimeout(seconds: timeout) {
-            try await backend.transcribeFileWithConfidence(samples: input)
+            guard let booster else {
+                let r = try await backend.transcribeFileWithConfidence(samples: input)
+                return Output(text: r.text, confidence: r.confidence, boosted: false, boostMs: nil, boostReplacements: 0)
+            }
+            // The CTC pass needs only the audio, so it starts now, alongside
+            // the batch decode.
+            let spotTask = Task.detached(priority: .userInitiated) { await booster.spot(samples: input) }
+            let r = try await backend.transcribeWithTimings(samples: input)
+            let t0 = Date()
+            guard !r.timings.isEmpty else {
+                return Output(text: r.text, confidence: r.confidence, boosted: false, boostMs: nil, boostReplacements: 0)
+            }
+            let evidence = try? await withHardTimeout(seconds: boostTimeout) { await spotTask.value }
+            guard let evidence else {
+                return Output(text: r.text, confidence: r.confidence, boosted: false,
+                              boostMs: Int(Date().timeIntervalSince(t0) * 1000), boostReplacements: 0)
+            }
+            let change = booster.rescore(text: r.text, tokenTimings: r.timings, evidence: evidence)
+            return Output(text: change?.text ?? r.text, confidence: r.confidence, boosted: true,
+                          boostMs: Int(Date().timeIntervalSince(t0) * 1000),
+                          boostReplacements: change?.replacements ?? 0)
         }
     }
 

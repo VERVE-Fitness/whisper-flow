@@ -179,6 +179,7 @@ struct MenuBarContent: View {
     }
 
     private var statusLine: String {
-        state.phase.label
+        guard case .idle = state.phase, let boost = state.boostStatus else { return state.phase.label }
+        return "\(state.phase.label). \(boost)"
     }
 }

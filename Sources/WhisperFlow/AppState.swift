@@ -46,6 +46,10 @@ final class AppState: ObservableObject {
     @Published var llmStatus: EmbeddedOllama.Status = .notStarted
     @Published var lastSttMs: Int?
     @Published var lastCleanupMs: Int?
+    /// Word booster progress, shown beside the model status. Nil when ready or off.
+    @Published var boostStatus: String?
+    /// Dictionary-word boosting on the final pass (FluidAudio CTC model).
+    let booster = DictionaryBooster()
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
     /// macOS is holding the login item back (System Settings, Login Items, Allow in the
     /// Background is off for Whisper Flow). Until 20 Oct 2026 the box just unticked itself.
@@ -451,9 +455,39 @@ final class AppState: ObservableObject {
                 // Ready the next dictation: a streaming session and a
                 // microphone engine, both built and waiting, neither running.
                 self.prepareNextDictation()
+                // Then, in the background, the word booster (downloaded the
+                // first time). Dictations run unboosted until it is ready.
+                self.startBoostUpdates()
             } catch {
                 self.phase = .error("model load failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Wires the word booster to its setting and to the dictionary, and
+    /// does the first refresh. Called once, after the speech model loads.
+    private func startBoostUpdates() {
+        booster.onStatus = { [weak self] status in
+            Task { @MainActor in self?.boostStatus = BoostSetting.statusLine(status) }
+        }
+        for name in [BoostSetting.changed, UserLexicon.dictionaryChanged] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshBoost() }
+            }
+        }
+        refreshBoost()
+    }
+
+    /// Never at key-down and never awaited by a dictation: the booster
+    /// loads its model once and rebuilds only when the word list changed.
+    private func refreshBoost() {
+        guard BoostSetting.isEnabled() else {
+            booster.turnOff()
+            return
+        }
+        let terms = BoostTermList.make(userDictionary: UserLexicon.shared.userStorage)
+        Task.detached(priority: .utility) { [booster] in
+            await booster.refresh(terms: terms, allowDownload: true)
         }
     }
 
@@ -1019,6 +1053,8 @@ final class AppState: ObservableObject {
             let appKind = AppKind.from(bundleID: appBundleID).rawValue
             let startMs = DictationTiming.startMs(keyDownAt: keyDownAt, firstBufferAt: capture.firstBufferAt)
             var decodeMs: Int?
+            var boosted: Bool?
+            var boostMs: Int?
             let usedKey = mode == .hotkey ? hotkeys.currentKey.rawValue : nil
             let usedStyle = mode == .hotkey ? hotkeys.currentStyle.rawValue : nil
             /// What every usage row from here on knows, whatever its outcome.
@@ -1028,7 +1064,8 @@ final class AppState: ObservableObject {
                                 app: appBundleID, appKind: appKind, contextTerms: contextTerms,
                                 namesFixed: namesFixed, caretFit: caretFit,
                                 startMs: startMs, decodeMs: decodeMs,
-                                key: usedKey, pressStyle: usedStyle)
+                                key: usedKey, pressStyle: usedStyle,
+                                boosted: boosted, boostMs: boostMs)
             }
             let audioSeconds = capture.capturedSeconds
             let deviceName = capture.activeDevice?.name ?? "?"
@@ -1134,8 +1171,15 @@ final class AppState: ObservableObject {
             if useBatch, let captured {
                 let decodeT0 = Date()
                 do {
-                    let batch = try await FinalPass.decode(samples: captured, backend: backend)
+                    // Boosting is checked here, not at key-down: until the
+                    // booster is ready (or with the setting off) the pass
+                    // runs plain.
+                    let wordBooster = BoostSetting.isEnabled() ? booster.ready : nil
+                    let batch = try await FinalPass.decode(samples: captured, backend: backend,
+                                                           booster: wordBooster)
                     decodeMs = Int(Date().timeIntervalSince(decodeT0) * 1000)
+                    boosted = batch.boosted
+                    boostMs = batch.boostMs
                     guard current() else { return }
                     sttConfidence = Double(batch.confidence)
                     // One or two words at low confidence is the accidental tap ("Thank you.")

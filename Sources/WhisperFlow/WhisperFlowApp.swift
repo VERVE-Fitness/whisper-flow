@@ -46,7 +46,17 @@ enum WhisperFlowMain {
             if let i = args.firstIndex(of: "--runs"), i + 1 < args.count, let n = Int(args[i + 1]), n > 0 {
                 runs = n
             }
-            exit(DictationBench.run(path: args[idx + 1], runs: runs, old: args.contains("--old")))
+            var boost: CommandLineBoostTerms?
+            if let i = args.firstIndex(of: "--boost"), i + 1 < args.count { boost = CommandLineBoostTerms(raw: args[i + 1]) }
+            var expect: [String] = []
+            if let i = args.firstIndex(of: "--expect"), i + 1 < args.count {
+                expect = args[i + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            }
+            exit(DictationBench.run(path: args[idx + 1], runs: runs, old: args.contains("--old"),
+                                    boost: boost, expect: expect,
+                                    showText: args.contains("--show-text"),
+                                    tuning: args.firstIndex(of: "--boost-tune").flatMap { i in
+                                        i + 1 < args.count ? BoostTuning.parse(args[i + 1]) : nil } ?? .standard))
         }
         if args.contains("--list-input-devices") {
             exit(runCLIListInputDevices())

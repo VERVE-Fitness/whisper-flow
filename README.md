@@ -70,10 +70,10 @@ WhisperFlow.app/Contents/MacOS/WhisperFlow --transcribe-file /path/to/audio.wav 
 WhisperFlow.app/Contents/MacOS/WhisperFlow --simulate-streaming /path/to/audio.wav
 WhisperFlow.app/Contents/MacOS/WhisperFlow --list-input-devices
 WhisperFlow.app/Contents/MacOS/WhisperFlow --capture-test 6 [--input builtin|default|<device uid>] [--no-stt] [--fresh]
-WhisperFlow.app/Contents/MacOS/WhisperFlow --dictation-bench /path/to/clip.wav [--runs 5] [--old]
+WhisperFlow.app/Contents/MacOS/WhisperFlow --dictation-bench /path/to/clip.wav [--runs 5] [--old] [--boost "A,B,C"] [--expect "A,B"] [--boost-tune "minsim=0.8"] [--show-text]
 ```
 
-`--dictation-bench` times the decode after release on a recorded clip with the same `FinalPass.decode` the app calls, and prints milliseconds and word counts per run and the median, never the text. `--old` times the sequence before December 2026 (600 ms pad, `finishStream`, then the batch re-check), after feeding the clip through a streaming session at real-time pace.
+`--dictation-bench` times the decode after release on a recorded clip with the same `FinalPass.decode` the app calls, and prints milliseconds and word counts per run and the median, never the text. `--old` times the sequence before December 2026 (600 ms pad, `finishStream`, then the batch re-check), after feeding the clip through a streaming session at real-time pace. `--boost "A,B,C"` boosts those words (the first run downloads the word booster model) and adds the boost time to each run; `--expect` counts how many of the named terms come out spelled exactly, unboosted and boosted; `--boost-tune` tries other FluidAudio thresholds; `--show-text` prints both transcripts, for made-up test clips only.
 
 `--capture-test` records through the same `AudioCapture` path a live dictation uses and prints buffer counts once a second, so you can switch the system input device mid-run (`SwitchAudioSource -t input -s "BlackHole 2ch"`) and watch it keep going.
 
@@ -353,6 +353,14 @@ The phrase list also joins the dictionary hints the LLM sees. At Stop, every mee
 
 The final text is now ONE batch pass over the whole clip (`STT/FinalPass.swift`): 250 ms of silence in front, clips under 1 s padded to 1 s, an 8 s hard timeout. The streaming session only drives the live words on the pill; it is not padded or finished on this path. If the batch pass fails or times out, the last streaming partial is used; if there is none, "Didn't catch that". Clips over 120 s keep the streaming final described below. The batch word floor still applies against the partial. stderr logs `[stt] final text from batch: N words (partial had M)`, counts only.
 
+### Boost my dictionary words (December 2026)
+
+Settings > Dictation > **Boost my dictionary words**, on by default (`boostDictionaryWords`). The final pass is rescored against your dictionary words plus the built-in VERVE words (`STT/DictionaryBoost.swift`): user words first, 3 characters or more, duplicates ignoring case dropped, at most 256. Words read from the screen never go in; the list can only be built from the dictionary's saved entries.
+
+It uses FluidAudio's own vocabulary boosting, the way its CLI does: a second small model, `FluidInference/parakeet-ctc-110m-coreml` (98 MB on disk, at `~/Library/Application Support/FluidAudio/Models/parakeet-ctc-110m-coreml`, CPU and Neural Engine, about 10 MB more resident memory), spots the words in the audio, and FluidAudio's rescorer swaps a heard word for a dictionary word only when both the sound and the spelling are close enough. The model downloads once in the background after the speech model loads, with progress on the status line; dictations run unboosted until it is ready. It loads once and the word list is rebuilt only when the dictionary changes.
+
+The CTC pass starts alongside the batch decode, so boosting adds about 80 ms on a 9 s clip. It sits inside the same 8 s timeout and gets its own 400 ms after the batch text is ready; if it is slow, fails or finds nothing, the plain batch text stands. The one threshold changed from FluidAudio's defaults is the spelling similarity, raised from 0.52 to 0.80: at the defaults, ordinary words like "story" and "nerve" were turned into Tori and VERVE. The live words on the pill are never boosted.
+
 ### The missing last two seconds (before December 2026; now clips over 120 s only)
 
 The sliding-window decoder commits words a window at a time, so the tail of a dictation can still be volatile when the key is released and never gets committed. Three changes together, with the judgement calls kept pure in `STT/TranscriptChoice.swift`:
@@ -374,7 +382,7 @@ Menu bar, **Whisper Flow settings…**, or `Cmd+,`. A native window inside the a
 
 | Section | What is in it | With no connection |
 |---|---|---|
-| **Dictation** | Microphone, what the keys do, Accessibility, Auto-learn corrections, Start at login, which cleanup model is running | All of it works |
+| **Dictation** | Microphone, what the keys do, Boost my dictionary words, Accessibility, Auto-learn corrections, Start at login, which cleanup model is running | All of it works |
 | **Meetings** | Connected as, Connect this Mac, Disconnect; Meeting prompts; Recognise my voice; Meeting bot mode and bot name; the Who is who queue with a play button on each clip | The connection block only |
 | **Dictionary and phrases** | The dictionary this Mac keeps; the team phrase list with what each phrase comes out as; the Heard wrong queue | The dictionary only |
 | **Snippets** | Mine and the team's: a cue, and the text it types | Local snippets only |
@@ -421,7 +429,7 @@ Accessibility reads are bounded twice over: `AXUIElementSetMessagingTimeout(elem
 ## Telemetry and diagnostics
 
 Each dictation appends one JSONL line to `~/Library/Application Support/WhisperFlow/usage.jsonl`:
-`{ts, mode, audio_seconds, raw_chars, cleaned_chars, stt_ms, cleanup_ms, cleanup_backend, raw_text, cleaned_text, input_device, stt_confidence, rms, outcome, stt_finish_ms, batch_ms, insert_ms, total_ms, tail_ms, cleanup_path, app, app_kind, context_terms, names_fixed, caret_fit, start_ms, decode_ms, paste_check, key, press_style}` (the last thirteen since December 2026, left out when not known). `total_ms` is key release to the paste being posted; `start_ms` is key-down to the first buffer of audio; `decode_ms` is the final batch pass alone; `paste_check` is `landed`, `not_landed` or `unknown`; `key` and `press_style` are the dictation key and style; `tail_ms` is how long the mic stayed open after release; `app` is the frontmost app's bundle id and `app_kind` its type (email, chat, code, terminal, browser, document, other); `context_terms` and `names_fixed` are counts only. Local file only. `stt_ms` is stop-press to final text; `stt_finish_ms`, `batch_ms` and `insert_ms` are the individual stages inside it. `input_device` reads `A → B` when the capture switched away from a silent device.
+`{ts, mode, audio_seconds, raw_chars, cleaned_chars, stt_ms, cleanup_ms, cleanup_backend, raw_text, cleaned_text, input_device, stt_confidence, rms, outcome, stt_finish_ms, batch_ms, insert_ms, total_ms, tail_ms, cleanup_path, app, app_kind, context_terms, names_fixed, caret_fit, start_ms, decode_ms, paste_check, key, press_style, boosted, boost_ms}` (the last fifteen since December 2026, left out when not known). `total_ms` is key release to the paste being posted; `start_ms` is key-down to the first buffer of audio; `decode_ms` is the final batch pass alone; `paste_check` is `landed`, `not_landed` or `unknown`; `key` and `press_style` are the dictation key and style; `boosted` says whether the final pass was rescored against the dictionary words and `boost_ms` what that added (never the words); `tail_ms` is how long the mic stayed open after release; `app` is the frontmost app's bundle id and `app_kind` its type (email, chat, code, terminal, browser, document, other); `context_terms` and `names_fixed` are counts only. Local file only. `stt_ms` is stop-press to final text; `stt_finish_ms`, `batch_ms` and `insert_ms` are the individual stages inside it. `input_device` reads `A → B` when the capture switched away from a silent device.
 
 **`app.log`.** The app used to write no log of its own — every `[capture]`/`[stop]`/`[stt]` note went to stderr, which goes nowhere when the app is launched from Finder. `fd 2` is now redirected to `~/Library/Application Support/WhisperFlow/app.log` at launch (append mode, last 5 MB kept, rotated to `app.log.1`). The CLI harness modes (`--transcribe-file`, `--capture-test`, …) are **not** redirected: their output belongs in the terminal. The stop pipeline writes one line per stage:
 

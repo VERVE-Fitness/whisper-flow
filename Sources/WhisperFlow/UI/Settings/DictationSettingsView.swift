@@ -81,6 +81,14 @@ struct DictationSettingsView: View {
                 .padding(.top, 4)
             }
 
+            SettingsBlock(title: "Dictionary",
+                          caption: BoostSetting.caption) {
+                Toggle("Boost my dictionary words", isOn: Binding(
+                    get: { BoostSetting.isEnabled() },
+                    set: { BoostSetting.setEnabled($0) }
+                ))
+            }
+
             SettingsBlock(title: "Sounds",
                           caption: "A quiet tick when the microphone is listening and a soft pop the moment you let go, so you know without looking.") {
                 Toggle("Sounds", isOn: Binding(
