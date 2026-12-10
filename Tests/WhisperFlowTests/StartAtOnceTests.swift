@@ -1,4 +1,5 @@
 import XCTest
+import CoreAudio
 @testable import WhisperFlow
 
 /// Group 1 of the December 2026 dictation work: the microphone starts on
@@ -62,5 +63,23 @@ final class StartAtOnceTests: XCTestCase {
         XCTAssertFalse(String(data: try JSONEncoder().encode(silent), encoding: .utf8)!.contains("start_ms"))
         let json = String(data: try JSONEncoder().encode(entry), encoding: .utf8)!
         XCTAssertTrue(json.contains("\"start_ms\":37"))
+    }
+}
+
+final class PrepareTransportTests: XCTestCase {
+    func testNeverPrepareOnBluetooth() {
+        XCTAssertFalse(PreparedEngine.shouldPrepare(isBluetooth: true))
+        XCTAssertTrue(PreparedEngine.shouldPrepare(isBluetooth: false))
+    }
+
+    func testBluetoothTransportsAreRecognised() {
+        let bt = AudioInputDevice(id: 1, uid: "a", name: "AirPods", transportType: kAudioDeviceTransportTypeBluetooth)
+        let le = AudioInputDevice(id: 2, uid: "b", name: "Buds", transportType: kAudioDeviceTransportTypeBluetoothLE)
+        let builtIn = AudioInputDevice(id: 3, uid: "c", name: "Mac", transportType: kAudioDeviceTransportTypeBuiltIn)
+        let usb = AudioInputDevice(id: 4, uid: "d", name: "USB", transportType: kAudioDeviceTransportTypeUSB)
+        XCTAssertFalse(PreparedEngine.shouldPrepare(isBluetooth: bt.isBluetooth))
+        XCTAssertFalse(PreparedEngine.shouldPrepare(isBluetooth: le.isBluetooth))
+        XCTAssertTrue(PreparedEngine.shouldPrepare(isBluetooth: builtIn.isBluetooth))
+        XCTAssertTrue(PreparedEngine.shouldPrepare(isBluetooth: usb.isBluetooth))
     }
 }

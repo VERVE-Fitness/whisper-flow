@@ -307,10 +307,13 @@ final class AudioCapture: @unchecked Sendable {
         }
     }
 
-    /// Installs the tap and returns the input format it was installed with.
-    /// The converter and target format are captured by the tap closure as
-    /// constants -- the real-time thread never reads a field that
-    /// stop()/reconfigure could be replacing.
+    /// Installs the tap and returns the input format it was installed with,
+    /// plus the tap's id. The converter and target format are captured by the
+    /// tap closure as constants. The stream continuation is NOT: the tap reads
+    /// `_continuation` under the lock on every buffer, and only yields while
+    /// its id is `_liveTapID`, so a prepared engine's tap can be installed
+    /// long before the dictation that uses it, and a stale engine's tap stays
+    /// silent after stop()/reconfigure has moved on.
     private func installTap(on input: AVAudioInputNode, deviceName: String) throws -> (AVAudioFormat, Int) {
         let inputFormat = input.outputFormat(forBus: 0)
         // A device mid-transition (Bluetooth profile switch, just-plugged USB
@@ -627,6 +630,11 @@ final class AudioCapture: @unchecked Sendable {
             discardPreparedOnQueue()
             return
         }
+        guard PreparedEngine.shouldPrepare(isBluetooth: device.isBluetooth) else {
+            discardPreparedOnQueue()
+            captureNote("not preparing an idle engine on Bluetooth \"\(device.name)\": an open input holds the headset in call quality; this dictation builds its engine at key-down")
+            return
+        }
         let key = PreparedEngine.key(deviceUID: device.uid, followsSystemDefault: followsDefault)
         if locked({ _prepared?.key }) == key { return }
         discardPreparedOnQueue()
@@ -785,6 +793,12 @@ final class AudioCapture: @unchecked Sendable {
 }
 /// An engine built between dictations and waiting to be started.
 struct PreparedEngine {
+    /// Never on Bluetooth. An idle input unit on AirPods or a headset can
+    /// keep it in the low-quality call profile all day, even with no
+    /// dictation running. With the lid shut `.builtIn` falls back to the
+    /// system default, which is often AirPods, so this is a common case.
+    static func shouldPrepare(isBluetooth: Bool) -> Bool { !isBluetooth }
+
     let engine: AVAudioEngine
     let key: String
     let tapID: Int
