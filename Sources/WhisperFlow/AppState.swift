@@ -805,10 +805,12 @@ final class AppState: ObservableObject {
     func pasteLastDictationAgain() {
         guard let text = lastDictationText, !isRecording else { return }
         let trusted = accessibility.isTrusted
+        // Saved now so the full snapshot has the menu-closing pause to finish.
+        let saved = trusted ? ClipboardSave.begin() : nil
         Task { @MainActor in
             // Let the menu close and focus settle back on the app first.
             try? await Task.sleep(nanoseconds: 200_000_000)
-            let insertion = await TextInserter.insert(text, accessibilityTrusted: trusted)
+            let insertion = await TextInserter.insert(text, accessibilityTrusted: trusted, clipboard: saved)
             switch insertion.outcome {
             case .inserted: pill.show(.inserted)
             case .copiedOnly, .focusLost: pill.show(.copiedOnly)
@@ -1010,7 +1012,7 @@ final class AppState: ObservableObject {
             let targetTask: Task<PasteTarget, Never>? = (mode != .window && accessibility.isTrusted)
                 ? PasteTarget.freeze()
                 : nil
-            let savedClipboard: ClipboardSnapshot? = targetTask != nil ? ClipboardSnapshot.capture() : nil
+            let savedClipboard: ClipboardSave? = targetTask != nil ? ClipboardSave.begin() : nil
             let tailMs = await waitAfterRelease()
             guard current() else { return }
             func totalMs() -> Int { Int(Date().timeIntervalSince(stopPressedAt) * 1000) }

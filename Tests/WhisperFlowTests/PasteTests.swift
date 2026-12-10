@@ -87,13 +87,13 @@ final class ClipboardRestoreTests: XCTestCase {
         b.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
         pb.clearContents()
         pb.writeObjects([a, b])
-        let snap = ClipboardSnapshot.capture(pb)
+        let snap = ClipboardSnapshot.capture(pb)!
         XCTAssertEqual(snap.items.count, 2)
 
         pb.clearContents()
         pb.setString("dictated", forType: .string)
         snap.restore(to: pb)
-        XCTAssertEqual(ClipboardSnapshot.capture(pb).items, snap.items)
+        XCTAssertEqual(ClipboardSnapshot.capture(pb)?.items, snap.items)
         XCTAssertEqual(pb.pasteboardItems?.first?.string(forType: .string), "plain")
         XCTAssertEqual(pb.pasteboardItems?.last?.data(forType: .png), Data([0x89, 0x50, 0x4E, 0x47]))
     }
@@ -103,10 +103,39 @@ final class ClipboardRestoreTests: XCTestCase {
         let pb = NSPasteboard(name: NSPasteboard.Name("wf-test-\(UUID().uuidString)"))
         defer { pb.releaseGlobally() }
         pb.clearContents()
-        let snap = ClipboardSnapshot.capture(pb)
+        let snap = ClipboardSnapshot.capture(pb)!
         pb.setString("dictated", forType: .string)
         snap.restore(to: pb)
         XCTAssertNil(pb.string(forType: .string))
+    }
+
+    func testWhichSnapshotIsRestored() {
+        // Full snapshot ready and nothing copied since: every item and type.
+        XCTAssertEqual(ClipboardRestoreSource.choose(keyUpChangeCount: 5, fullSnapshotChangeCount: 5,
+                                                     changeCountAtPaste: 5), .full)
+        // Snapshot not finished (or timed out): the string saved at key-up.
+        XCTAssertEqual(ClipboardRestoreSource.choose(keyUpChangeCount: 5, fullSnapshotChangeCount: nil,
+                                                     changeCountAtPaste: 5), .keyUpString)
+        // Something copied after key-up: the string on the clipboard now.
+        XCTAssertEqual(ClipboardRestoreSource.choose(keyUpChangeCount: 5, fullSnapshotChangeCount: 5,
+                                                     changeCountAtPaste: 6), .currentString)
+        XCTAssertEqual(ClipboardRestoreSource.choose(keyUpChangeCount: -1, fullSnapshotChangeCount: nil,
+                                                     changeCountAtPaste: 3), .currentString)
+        XCTAssertEqual(ClipboardSave.fullCaptureLimit, 0.25)
+    }
+
+    @MainActor
+    func testSaveReadsTheStringAtOnceAndTheFullSnapshotInTheBackground() async throws {
+        let pb = NSPasteboard(name: NSPasteboard.Name("wf-test-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setString("before", forType: .string)
+        let save = ClipboardSave.begin(pb)
+        XCTAssertEqual(save.string, "before")
+        XCTAssertEqual(save.changeCount, pb.changeCount)
+        for _ in 0..<50 where save.full == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(save.full?.changeCount, pb.changeCount)
+        XCTAssertEqual(save.full?.items.first?.entries.first?.type, .string)
     }
 
     func testProviderRecordsTheFirstRead() {

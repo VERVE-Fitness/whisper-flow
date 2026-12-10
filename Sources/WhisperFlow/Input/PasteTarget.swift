@@ -189,7 +189,7 @@ enum ClipboardRestore {
 
 /// Everything on the clipboard, every item and every type, so a dictation
 /// gives back an image, a file or rich text exactly as it found it.
-struct ClipboardSnapshot {
+struct ClipboardSnapshot: @unchecked Sendable {
     struct Item: Equatable {
         var entries: [(type: NSPasteboard.PasteboardType, data: Data)]
         static func == (a: Item, b: Item) -> Bool {
@@ -200,12 +200,17 @@ struct ClipboardSnapshot {
     let items: [Item]
     let changeCount: Int
 
-    @MainActor
-    static func capture(_ pasteboard: NSPasteboard = .general) -> ClipboardSnapshot {
+    /// Reads every type of every item. Can be slow (a large image, or an
+    /// app such as Excel that promises many formats and renders each one on
+    /// request), so the app runs it off the main actor (see ClipboardSave).
+    /// Returns nil if the clipboard changed while it was being read.
+    static func capture(_ pasteboard: NSPasteboard = .general) -> ClipboardSnapshot? {
+        let before = pasteboard.changeCount
         let items = (pasteboard.pasteboardItems ?? []).map { item in
             Item(entries: item.types.compactMap { type in item.data(forType: type).map { (type, $0) } })
         }
-        return ClipboardSnapshot(items: items, changeCount: pasteboard.changeCount)
+        guard pasteboard.changeCount == before else { return nil }
+        return ClipboardSnapshot(items: items, changeCount: before)
     }
 
     @MainActor
@@ -218,6 +223,69 @@ struct ClipboardSnapshot {
             return out
         }
         if !restored.isEmpty { pasteboard.writeObjects(restored) }
+    }
+}
+
+/// The person's clipboard, saved at key-up without ever holding up the
+/// paste. The change count and the plain string are read on the main actor
+/// (cheap, as before December 2026). The full all-types snapshot is read in
+/// a detached task with a 0.25 s limit.
+///
+/// Reading NSPasteboard off the main thread is acceptable here: reads go to
+/// the pasteboard server and AppKit does not require the main thread for
+/// them, this task never writes, and a read that overlaps a change (ours at
+/// paste time or the person's) is caught by the change count check in
+/// `ClipboardSnapshot.capture` and thrown away.
+final class ClipboardSave: @unchecked Sendable {
+    static let fullCaptureLimit: Double = 0.25
+
+    let changeCount: Int
+    let string: String?
+    private let lock = NSLock()
+    private var _full: ClipboardSnapshot?
+
+    init(changeCount: Int, string: String?) {
+        self.changeCount = changeCount
+        self.string = string
+    }
+
+    /// The full snapshot if it finished in time. Never waits.
+    var full: ClipboardSnapshot? { lock.lock(); defer { lock.unlock() }; return _full }
+
+    fileprivate func setFull(_ snapshot: ClipboardSnapshot) {
+        lock.lock(); _full = snapshot; lock.unlock()
+    }
+
+    @MainActor
+    static func begin(_ pasteboard: NSPasteboard = .general) -> ClipboardSave {
+        let save = ClipboardSave(changeCount: pasteboard.changeCount, string: pasteboard.string(forType: .string))
+        nonisolated(unsafe) let pb = pasteboard
+        Task.detached(priority: .userInitiated) {
+            // A capture that runs past the limit is dropped even if it
+            // finishes later: the string-only restore covers it.
+            if let snapshot = try? await withHardTimeout(seconds: fullCaptureLimit, { ClipboardSnapshot.capture(pb) }) {
+                save.setFull(snapshot)
+            }
+        }
+        return save
+    }
+}
+
+/// What goes back on the clipboard after the paste.
+enum ClipboardRestoreSource: Equatable {
+    /// Every item and type, from the full snapshot.
+    case full
+    /// The plain string saved at key-up (the snapshot was not ready).
+    case keyUpString
+    /// Something was copied after key-up: the plain string on the clipboard
+    /// at paste time.
+    case currentString
+
+    /// Pure: which saved copy to put back.
+    static func choose(keyUpChangeCount: Int, fullSnapshotChangeCount: Int?, changeCountAtPaste: Int) -> ClipboardRestoreSource {
+        guard changeCountAtPaste == keyUpChangeCount else { return .currentString }
+        if fullSnapshotChangeCount == changeCountAtPaste { return .full }
+        return .keyUpString
     }
 }
 

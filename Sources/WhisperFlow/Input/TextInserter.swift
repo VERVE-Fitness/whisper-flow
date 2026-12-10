@@ -31,12 +31,12 @@ enum TextInserter {
     /// frontmost now, as "Paste last dictation again" wants). If focus has
     /// moved since, it is put back first (see FocusRestore); if that fails,
     /// nothing is pasted anywhere and the text is left on the clipboard.
-    /// `clipboard` is the person's clipboard captured at key-up, reused when
-    /// nothing has been copied since so the paste does not wait on it.
+    /// `clipboard` is the person's clipboard saved at key-up (ClipboardSave);
+    /// nil reads the plain string now.
     @MainActor
     static func insert(_ text: String, accessibilityTrusted: Bool,
                        target targetTask: Task<PasteTarget, Never>? = nil,
-                       clipboard: ClipboardSnapshot? = nil) async -> Insertion {
+                       clipboard: ClipboardSave? = nil) async -> Insertion {
         guard accessibilityTrusted else {
             copyToPasteboard(text)
             return Insertion(outcome: .copiedOnly, pasteCheck: nil)
@@ -76,8 +76,18 @@ enum TextInserter {
         }
 
         let pasteboard = NSPasteboard.general
-        let saved = (clipboard?.changeCount == pasteboard.changeCount ? clipboard : nil)
-            ?? ClipboardSnapshot.capture(pasteboard)
+        // Never waits on the full snapshot: it is used only if it is already
+        // done and nothing has been copied since.
+        let full = clipboard?.full
+        let source = ClipboardRestoreSource.choose(keyUpChangeCount: clipboard?.changeCount ?? -1,
+                                                   fullSnapshotChangeCount: full?.changeCount,
+                                                   changeCountAtPaste: pasteboard.changeCount)
+        let savedString: String?
+        switch source {
+        case .full: savedString = nil
+        case .keyUpString: savedString = clipboard?.string
+        case .currentString: savedString = pasteboard.string(forType: .string)
+        }
 
         let provider = PasteDataProvider(text: toInsert)
         let item = NSPasteboardItem()
@@ -115,7 +125,12 @@ enum TextInserter {
             guard ClipboardRestore.shouldRestore(currentChangeCount: pasteboard.changeCount,
                                                  ourChangeCount: ourChangeCount,
                                                  keepOurs: session.keepOurs) else { return }
-            saved.restore(to: pasteboard)
+            if source == .full, let full {
+                full.restore(to: pasteboard)
+            } else {
+                pasteboard.clearContents()
+                if let savedString { pasteboard.setString(savedString, forType: .string) }
+            }
         }
 
         return Insertion(outcome: .inserted, pasteCheck: check)
