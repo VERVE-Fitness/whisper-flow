@@ -4,10 +4,17 @@ import AppKit
 /// State the floating status pill renders. Only shown for hotkey/toggle
 /// dictations (window-button dictations use the M1 in-window flow instead).
 enum PillState: Equatable {
-    case listening(partial: String)
+    /// `ending` decides the hint under an empty partial: only a hands-free
+    /// dictation is finished by any key, so only it says so.
+    case listening(partial: String, ending: ListeningEnd = .release)
+    /// The key is up and the text is not in yet. Only shown when the paste
+    /// has not happened within 250 ms of the release (see AppState).
     case cleaning
     case inserted
     case copiedOnly
+    /// The paste was posted but the field did not change: the text is still
+    /// on the clipboard, so ⌘V puts it in.
+    case pasteNotLanded
     /// Nothing was typed: the clip was near-silent, too short, or the
     /// decoder's own confidence on the re-checked batch pass was too low to
     /// trust (see AppState.stopRecording's silence/confidence gates).
@@ -42,11 +49,14 @@ enum PillState: Equatable {
     case updateFailed(String)
     /// First launch of the copy a one-click update just installed.
     case updated(version: String)
+    /// Auto-learn just picked up a correction the person made by hand. Only
+    /// shown when the pill is otherwise free (see AppState).
+    case learned(term: String)
 
     var isTerminal: Bool {
         switch self {
-        case .inserted, .copiedOnly, .discarded, .failed, .flowConnected, .accessibilityAfterUpdate,
-             .updateFailed, .updated: return true
+        case .inserted, .copiedOnly, .pasteNotLanded, .discarded, .failed, .flowConnected, .accessibilityAfterUpdate,
+             .updateFailed, .updated, .learned: return true
         default: return false
         }
     }
@@ -64,31 +74,95 @@ enum PillState: Equatable {
         // they sit long enough to be read from across the desk.
         case .updateFailed: return 8.0
         case .updated: return 4.0
+        case .learned: return 2.5
         case .failed: return 3.5
+        // The text is in; the pill only has to get out of the way.
+        case .inserted: return 0.3
+        case .pasteNotLanded: return 4.0
         default: return 1.0
         }
+    }
+
+    /// The hint shown while listening, before any words have come in.
+    static func listeningHint(_ ending: ListeningEnd) -> String {
+        ending.hint
+    }
+}
+
+/// The bars on the listening pill, fed about 20 times a second from the RMS
+/// the capture already computes for every buffer. No extra audio tap.
+@MainActor
+final class PillLevelModel: ObservableObject {
+    static let barCount = 5
+    @Published private(set) var bars: [CGFloat] = Array(repeating: 0, count: PillLevelModel.barCount)
+
+    /// Push the latest level: the bars scroll left, newest on the right.
+    func push(rms: Float) {
+        var next = Array(bars.dropFirst())
+        next.append(CGFloat(LevelMeter.height(rms: rms)))
+        bars = next
+    }
+
+    func reset() {
+        bars = Array(repeating: 0, count: Self.barCount)
+    }
+}
+
+enum LevelMeter {
+    /// Updates per second while listening.
+    static let rate: Double = 20
+    /// Quietest and loudest levels the bars show, in dBFS.
+    static let floorDb: Float = -55
+    static let ceilingDb: Float = -12
+
+    /// 0 (room tone or less) to 1 (loud speech), on a dB scale so ordinary
+    /// speech sits in the middle instead of at the bottom.
+    static func height(rms: Float) -> Float {
+        guard rms > 0 else { return 0 }
+        let db = 20 * log10(rms)
+        let clamped = min(max(db, floorDb), ceilingDb)
+        return (clamped - floorDb) / (ceilingDb - floorDb)
+    }
+}
+
+private struct LevelBars: View {
+    @ObservedObject var model: PillLevelModel
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 2) {
+            ForEach(Array(model.bars.enumerated()), id: \.offset) { _, level in
+                Capsule()
+                    .fill(Color.white.opacity(0.85))
+                    .frame(width: 3, height: 3 + 11 * level)
+            }
+        }
+        .frame(height: 14)
+        .animation(.linear(duration: 1 / LevelMeter.rate), value: model.bars)
     }
 }
 
 private struct PillContentView: View {
     let state: PillState
+    let levels: PillLevelModel
     var onTapStop: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             switch state {
-            case .listening(let partial):
+            case .listening(let partial, let ending):
                 Circle()
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
+                LevelBars(model: levels)
                 Text(partial.isEmpty
-                     ? "Listening… any key finishes · esc cancels"
+                     ? PillState.listeningHint(ending)
                      : "Listening… \(trailing(partial, 60))")
                     .lineLimit(1)
             case .cleaning:
                 ProgressView()
                     .controlSize(.small)
-                Text("Cleaning…")
+                Text("Working…")
+                    .foregroundStyle(.white.opacity(0.75))
             case .inserted:
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -96,7 +170,11 @@ private struct PillContentView: View {
             case .copiedOnly:
                 Image(systemName: "doc.on.clipboard")
                     .foregroundStyle(.secondary)
-                Text("Copied — paste with ⌘V")
+                Text("Copied. Paste with ⌘V")
+            case .pasteNotLanded:
+                Image(systemName: "doc.on.clipboard")
+                    .foregroundStyle(.yellow)
+                Text("Didn't paste. Press ⌘V")
             case .discarded:
                 Image(systemName: "questionmark.circle")
                     .foregroundStyle(.secondary)
@@ -137,6 +215,11 @@ private struct PillContentView: View {
                     .foregroundStyle(.yellow)
                 Text(SelfUpdater.failedText(reason: reason))
                     .lineLimit(1)
+            case .learned(let term):
+                Image(systemName: "text.badge.checkmark")
+                    .foregroundStyle(.green)
+                Text("Learned: \(trailing(term, 40))")
+                    .lineLimit(1)
             case .updated(let version):
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -173,12 +256,32 @@ final class StatusPillController {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<AnyView>?
     private var autoHideWorkItem: DispatchWorkItem?
+    private let levels = PillLevelModel()
+    private var levelTimer: Timer?
 
     var onTapStop: (() -> Void)?
+
+    /// Start feeding the bars from `read` about 20 times a second. Cheap: a
+    /// lock read of the last buffer's RMS and a five-element array.
+    func startLevelMeter(read: @escaping () -> Float) {
+        stopLevelMeter()
+        let timer = Timer(timeInterval: 1 / LevelMeter.rate, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.levels.push(rms: read()) }
+        }
+        levelTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stopLevelMeter() {
+        levelTimer?.invalidate()
+        levelTimer = nil
+        levels.reset()
+    }
 
     func show(_ state: PillState) {
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
+        if case .listening = state {} else { stopLevelMeter() }
 
         let panel = panelOrMake()
         update(state)
@@ -195,7 +298,7 @@ final class StatusPillController {
     }
 
     func update(_ state: PillState) {
-        let content = PillContentView(state: state, onTapStop: { [weak self] in
+        let content = PillContentView(state: state, levels: levels, onTapStop: { [weak self] in
             self?.onTapStop?()
         })
         if let hostingView {
@@ -209,6 +312,7 @@ final class StatusPillController {
     }
 
     func hide() {
+        stopLevelMeter()
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
         panel?.orderOut(nil)
@@ -217,7 +321,7 @@ final class StatusPillController {
     private func panelOrMake() -> NSPanel {
         if let panel { return panel }
 
-        let content = PillContentView(state: .listening(partial: ""), onTapStop: { [weak self] in
+        let content = PillContentView(state: .listening(partial: ""), levels: levels, onTapStop: { [weak self] in
             self?.onTapStop?()
         })
         let hosting = NSHostingView(rootView: AnyView(content))

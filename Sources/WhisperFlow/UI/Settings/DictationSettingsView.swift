@@ -8,6 +8,9 @@ import AppKit
 struct DictationSettingsView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var accessibility: AccessibilityPermission
+    @ObservedObject var model: SettingsModel
+    @State private var dictationKey = DictationKey.current()
+    @State private var pressStyle = PressStyle.current()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -33,11 +36,38 @@ struct DictationSettingsView: View {
             }
 
             SettingsBlock(title: "Keys",
-                          caption: "Hotkeys are fixed for now. They need Accessibility, which is why the app asks for it on the first launch after an update.") {
-                VStack(alignment: .leading, spacing: 6) {
-                    keyRow("Hold Right Option", "Talk while you hold it. Let go and the text is typed where the cursor is.")
-                    keyRow("Command and Right Option", "Hands free. Any key finishes it, escape throws it away.")
+                          caption: "The keys need Accessibility, which is why the app asks for it on the first launch after an update. Escape throws a dictation away in every style.") {
+                Picker("Dictation key", selection: $dictationKey) {
+                    ForEach(DictationKey.allCases) { key in
+                        Text(key.displayName).tag(key)
+                    }
                 }
+                .frame(maxWidth: 320, alignment: .leading)
+                .onChange(of: dictationKey) { _, value in
+                    UserDefaults.standard.set(value.rawValue, forKey: DictationKey.defaultsKey)
+                }
+                Picker("Press style", selection: $pressStyle) {
+                    ForEach(PressStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 320, alignment: .leading)
+                .onChange(of: pressStyle) { _, value in
+                    UserDefaults.standard.set(value.rawValue, forKey: PressStyle.defaultsKey)
+                }
+                if dictationKey == .fn {
+                    Text("If pressing Fn opens the emoji picker or starts Apple dictation, set \"Press fn key to\" to \"Do Nothing\" in System Settings, Keyboard.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(KeyHelp.lines(key: dictationKey, style: pressStyle).enumerated()), id: \.offset) { _, line in
+                        keyRow(line.title, line.detail)
+                    }
+                }
+                .padding(.top, 4)
                 HStack(spacing: 8) {
                     Image(systemName: accessibility.isTrusted ? "checkmark.circle" : "exclamationmark.triangle")
                     if accessibility.isTrusted {
@@ -49,6 +79,22 @@ struct DictationSettingsView: View {
                     }
                 }
                 .padding(.top, 4)
+            }
+
+            SettingsBlock(title: "Dictionary",
+                          caption: BoostSetting.caption) {
+                Toggle("Boost my dictionary words", isOn: Binding(
+                    get: { BoostSetting.isEnabled() },
+                    set: { BoostSetting.setEnabled($0) }
+                ))
+            }
+
+            SettingsBlock(title: "Sounds",
+                          caption: "A quiet tick when the microphone is listening and a soft pop the moment you let go, so you know without looking.") {
+                Toggle("Sounds", isOn: Binding(
+                    get: { DictationSounds.isEnabled() },
+                    set: { DictationSounds.setEnabled($0) }
+                ))
             }
 
             SettingsBlock(title: "Learning and startup") {
@@ -75,6 +121,17 @@ struct DictationSettingsView: View {
                     Button("Open Login Items settings") { SMAppService.openSystemSettingsLoginItems() }
                         .buttonStyle(.link)
                 }
+            }
+
+            SettingsBlock(title: "Tidy-up",
+                          caption: "Fast tidies most dictations with simple rules the moment you let go of the key, and only asks the language model when you correct yourself mid-sentence or dictate a list. Always use the model is slower, about two seconds a dictation, and is how the app worked before.") {
+                Picker("Tidy-up", selection: $model.cleanupMode) {
+                    ForEach(CleanupMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
             }
 
             SettingsBlock(title: "Cleanup model",

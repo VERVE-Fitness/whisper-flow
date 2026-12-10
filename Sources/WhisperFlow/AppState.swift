@@ -46,6 +46,10 @@ final class AppState: ObservableObject {
     @Published var llmStatus: EmbeddedOllama.Status = .notStarted
     @Published var lastSttMs: Int?
     @Published var lastCleanupMs: Int?
+    /// Word booster progress, shown beside the model status. Nil when ready or off.
+    @Published var boostStatus: String?
+    /// Dictionary-word boosting on the final pass (FluidAudio CTC model).
+    let booster = DictionaryBooster()
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
     /// macOS is holding the login item back (System Settings, Login Items, Allow in the
     /// Background is off for Whisper Flow). Until 20 Oct 2026 the box just unticked itself.
@@ -142,6 +146,16 @@ final class AppState: ObservableObject {
     /// untouched, unclipped audio.
     private var feedTask: Task<[Float], Never>?
     private var recordStart: Date?
+    /// Identifies the dictation the mic is recording for, so a late "first
+    /// audio" signal from an abandoned one is ignored.
+    private var dictationToken: UUID?
+    /// False from key-down until the press has lasted 150 ms (hold), so an
+    /// accidental tap can be thrown away with no pill, no sound, no log row.
+    private var isConfirmed = false
+    /// When the first buffer of this dictation reached us.
+    private var firstAudioAt: Date?
+    /// The listening pill is up for this dictation.
+    private var listeningShown = false
     private var currentMode: DictationMode = .window
     private var accessibilityCancellable: AnyCancellable?
     /// Text before the caret in the target document, captured once at
@@ -151,7 +165,20 @@ final class AppState: ObservableObject {
     /// The read runs off the main actor (an unresponsive target app used to
     /// freeze the start of the recording), so what is held here is the task,
     /// not the text; the cleanup stage awaits it long after it has finished.
-    private var focusContextTask: Task<String?, Never>?
+    /// Since December 2026 the read also takes the text after the caret, the
+    /// frontmost app and names from the focused window (FocusContext.Snapshot).
+    private var focusContextTask: Task<FocusContext.Snapshot, Never>?
+    /// The frontmost app at key-down, read on the main actor so it is right
+    /// even when the accessibility read fails.
+    private var keyDownApp: String?
+    /// Set the first time the planner says this recording will need the
+    /// model, so the model is warmed once per dictation, not per partial.
+    private var preparedThisRecording = false
+    /// A model clean-up started at key release on the text the pill was
+    /// showing, before the final pass was in (see stopRecording). Held here
+    /// so the watchdog can cancel it. It only ever returns a result: it has
+    /// no way to insert text on its own.
+    private var speculativeCleanup: Task<CleanupResult, Never>?
     /// Defense-in-depth against stopRecording() being entered twice for one
     /// dictation: the actual observed cause was duplicate flagsChanged
     /// delivery (see HotkeyManager.lastHandledFlagsTimestamp), now deduped at
@@ -198,11 +225,10 @@ final class AppState: ObservableObject {
     /// purpose: it runs alongside cleanup and must never be the reason a
     /// dictation feels slow.
     static let backgroundRefreshTimeout: TimeInterval = 2
-    /// Keep the mic open this long after the key is released: people let go
-    /// of the key on the last syllable, and the sliding-window decoder needs
-    /// the trailing silence to commit the final word. 400 ms since week 3,
-    /// alongside the silence pad and the batch re-check in TranscriptChoice.
-    private static var releaseTailNanoseconds: UInt64 { TranscriptChoice.releaseTailNanoseconds }
+    /// The mic stays open after the key is released: people let go of the
+    /// key on the last syllable. 400 ms flat from week 3; since December 2026
+    /// it ends as soon as the mic has been quiet for 200 ms (see ReleaseTail),
+    /// and falls back to the 400 ms when there is no level to go on.
 
     var isRecording: Bool { phase == .recording }
     /// `.error` is deliberately recordable: an error is a message about the
@@ -351,6 +377,10 @@ final class AppState: ObservableObject {
         resumePendingUploads()
         startCalendarPrompts()
 
+        CorrectionLearner.onLearned = { [weak self] term in
+            self?.showLearnedIfFree(term)
+        }
+
         pill.onTapStop = { [weak self] in
             guard let self else { return }
             // A meeting owns the pill while it records, so a tap means "stop
@@ -376,14 +406,33 @@ final class AppState: ObservableObject {
                 self.pill.update(.meeting(elapsed: elapsed))
             }
 
+        hotkeys.onPress = { [weak self] in
+            guard let self else { return }
+            guard self.accessibility.isTrusted, self.canRecord else {
+                // Not starting: put the key machine back to idle so the next
+                // press (Toggle, Both) is a fresh start, not a "finish" of
+                // nothing.
+                self.hotkeys.reset()
+                return
+            }
+            self.beginDictation(mode: .hotkey, confirmed: false)
+        }
         hotkeys.onStart = { [weak self] in
-            guard let self, self.accessibility.isTrusted, self.canRecord else { return }
-            self.beginDictation(mode: .hotkey)
+            guard let self, self.isRecording, self.currentMode == .hotkey else { return }
+            self.confirmDictation()
+        }
+        hotkeys.onDiscard = { [weak self] in
+            guard let self, self.isRecording, self.currentMode == .hotkey, !self.isConfirmed else { return }
+            self.cancelDictation()
         }
         hotkeys.onFinish = { [weak self] in
             guard let self else { return }
             guard self.isRecording, self.currentMode == .hotkey else { return }
             self.stopRecording()
+        }
+        hotkeys.onHandsFree = { [weak self] in
+            guard let self, self.isRecording, self.listeningShown, self.currentMode == .hotkey else { return }
+            self.pill.update(.listening(partial: self.rawTranscript, ending: self.listeningEnd))
         }
         hotkeys.onCancel = { [weak self] in
             guard let self else { return }
@@ -403,10 +452,53 @@ final class AppState: ObservableObject {
                     }
                 }
                 self.phase = .idle
+                // Ready the next dictation: a streaming session and a
+                // microphone engine, both built and waiting, neither running.
+                self.prepareNextDictation()
+                // Then, in the background, the word booster (downloaded the
+                // first time). Dictations run unboosted until it is ready.
+                self.startBoostUpdates()
             } catch {
                 self.phase = .error("model load failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Wires the word booster to its setting and to the dictionary, and
+    /// does the first refresh. Called once, after the speech model loads.
+    private func startBoostUpdates() {
+        booster.onStatus = { [weak self] status in
+            Task { @MainActor in self?.boostStatus = BoostSetting.statusLine(status) }
+        }
+        for name in [BoostSetting.changed, UserLexicon.dictionaryChanged] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshBoost() }
+            }
+        }
+        refreshBoost()
+    }
+
+    /// Never at key-down and never awaited by a dictation: the booster
+    /// loads its model once and rebuilds only when the word list changed.
+    private func refreshBoost() {
+        guard BoostSetting.isEnabled() else {
+            booster.turnOff()
+            return
+        }
+        let terms = BoostTermList.make(userDictionary: UserLexicon.shared.userStorage)
+        Task.detached(priority: .utility) { [booster] in
+            await booster.refresh(terms: terms, allowDownload: true)
+        }
+    }
+
+    /// Builds what the next key press needs, in the background: the next
+    /// streaming session and an idle, prepared microphone engine. Called at
+    /// launch and after every dictation, however it ended. The engine part
+    /// queues behind any teardown still running, so it never overlaps one.
+    private func prepareNextDictation() {
+        backend.prewarmStream()
+        let selection = inputSelection
+        Task { [capture] in await capture.prepare(selection: selection) }
     }
 
     /// The menu's "Update available" item. Nothing here happens on its own:
@@ -492,6 +584,9 @@ final class AppState: ObservableObject {
         inputSelection = selection
         InputDeviceSelection.saved = selection
         os_log("input device selection changed: %{public}@", String(describing: selection))
+        // Rebuild the waiting engine for the new microphone (a no-op while a
+        // dictation is running; the one after it rebuilds it then).
+        Task { [capture] in await capture.prepare(selection: selection) }
     }
 
     // MARK: - Window button entry point (M1 behaviour: unchanged)
@@ -506,7 +601,10 @@ final class AppState: ObservableObject {
 
     // MARK: - Shared start/stop path
 
-    private func beginDictation(mode: DictationMode) {
+    /// `confirmed: false` is a hotkey press still inside its 150 ms
+    /// debounce: the microphone starts now, so the first word is never
+    /// clipped, but nothing is shown or heard until `confirmDictation()`.
+    private func beginDictation(mode: DictationMode, confirmed: Bool = true) {
         guard canRecord else { return }
         currentMode = mode
         rawTranscript = ""
@@ -514,12 +612,20 @@ final class AppState: ObservableObject {
         lastSttMs = nil
         lastCleanupMs = nil
         recordStart = Date()
+        isConfirmed = confirmed
+        firstAudioAt = nil
+        listeningShown = false
+        let token = UUID()
+        dictationToken = token
+        preparedThisRecording = false
+        speculativeCleanup?.cancel()
+        speculativeCleanup = nil
         focusContextTask?.cancel()
-        focusContextTask = accessibility.isTrusted ? Task { await FocusContext.captureBeforeCaret() } : nil
-
-        if mode != .window {
-            pill.show(.listening(partial: ""))
-        }
+        let frontApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        keyDownApp = frontApp
+        focusContextTask = accessibility.isTrusted
+            ? Task.detached { await FocusContext.captureSnapshot(bundleID: frontApp) }
+            : nil
 
         // Recording from this instant, BEFORE the engine is up: a key release
         // that lands during Bluetooth negotiation must be honoured as a stop
@@ -532,38 +638,55 @@ final class AppState: ObservableObject {
         }
         captureStartTask = startTask
 
-        // One task covers engine bring-up AND streaming-session bring-up, and
-        // it is assigned synchronously here, so stopRecording can always
-        // snapshot it: a stop that lands 100 ms in awaits the whole chain
-        // instead of finding a nil it can't wait on. The capture stream is
-        // unbounded-buffered, so audio arriving while startStream is still
-        // loading accumulates and is drained once feedTask starts.
+        // The streaming session comes up alongside the engine rather than
+        // after it (it is normally already built: see prewarmStream). Audio
+        // that arrives before it is ready waits in a backlog, so nothing the
+        // person said is lost to the live preview either.
+        let gate = StreamGate()
         let streamTask = Task { [backend] in
-            let stream = try await startTask.value
             try await backend.startStream { [weak self] partial in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.dictationToken == token else { return }
                     self.rawTranscript = partial.displayText
-                    if self.currentMode != .window {
-                        self.pill.update(.listening(partial: partial.displayText))
+                    if self.currentMode != .window, self.listeningShown {
+                        self.pill.update(.listening(partial: partial.displayText,
+                                                    ending: self.listeningEnd))
                     }
+                    self.prepareModelIfNeeded(for: partial.displayText)
                 }
             }
-            await MainActor.run {
-                self.feedTask = Task { [backend] in
-                    var captured: [Float] = []
-                    for await chunk in stream {
-                        captured.append(contentsOf: chunk)
-                        try? await backend.feed(samples: chunk)
-                    }
-                    return captured
-                }
-            }
+            gate.open()
         }
         streamStartTask = streamTask
 
+        // Drains the capture stream from the first buffer: keeps every
+        // sample for the final pass and the guards, and forwards them to the
+        // streaming session for the live words.
+        feedTask = Task { [backend, weak self] in
+            guard let stream = try? await startTask.value else { return [] }
+            var captured: [Float] = []
+            var backlog: [[Float]] = []
+            var first = true
+            for await chunk in stream {
+                if first {
+                    first = false
+                    await MainActor.run { self?.audioArrived(token: token) }
+                }
+                captured.append(contentsOf: chunk)
+                if gate.isOpen {
+                    for pending in backlog { try? await backend.feed(samples: pending) }
+                    backlog.removeAll()
+                    try? await backend.feed(samples: chunk)
+                } else {
+                    backlog.append(chunk)
+                }
+            }
+            return captured
+        }
+
         Task {
             do {
+                _ = try await startTask.value
                 try await streamTask.value
             } catch {
                 // Only report if nobody has already moved us on (a stop that
@@ -573,11 +696,41 @@ final class AppState: ObservableObject {
                 capture.stop()
                 captureStartTask = nil
                 streamStartTask = nil
+                backend.resetStream()
+                prepareNextDictation()
                 if mode != .window {
                     pill.show(.failed(error.localizedDescription))
                     hotkeys.reset()
                 }
             }
+        }
+    }
+
+    /// The press has lasted the 150 ms debounce (or was the hands-free chord):
+    /// it is a real dictation. The pill appears as soon as audio is flowing.
+    private func confirmDictation() {
+        guard isRecording else { return }
+        isConfirmed = true
+        showListeningIfReady()
+    }
+
+    /// The first buffer of this dictation has arrived.
+    private func audioArrived(token: UUID) {
+        guard dictationToken == token, isRecording else { return }
+        firstAudioAt = Date()
+        showListeningIfReady()
+    }
+
+    /// Pill (and, later, the start sound) only once the press is confirmed
+    /// AND the microphone is delivering: never for an accidental tap, and
+    /// never a "Listening…" that is not actually listening yet.
+    private func showListeningIfReady() {
+        guard isRecording, isConfirmed, firstAudioAt != nil, !listeningShown else { return }
+        listeningShown = true
+        if currentMode != .window {
+            DictationSounds.playStart()
+            pill.show(.listening(partial: rawTranscript, ending: listeningEnd))
+            pill.startLevelMeter { [capture] in capture.currentLevel }
         }
     }
 
@@ -587,17 +740,20 @@ final class AppState: ObservableObject {
         guard isRecording, !isStopping else { return }
         isStopping = true
         phase = .idle
+        dictationToken = nil
         pill.hide()
         // Snapshot and clear the handles synchronously: a re-chord that lands
         // during teardown starts a fresh session with fresh handles, and this
         // teardown must only ever touch the old ones.
         let streamTask = streamStartTask
+        let startTask = captureStartTask
         captureStartTask = nil
         streamStartTask = nil
         focusContextTask?.cancel()
         focusContextTask = nil
         Task {
             defer { isStopping = false }
+            _ = try? await startTask?.value
             _ = try? await streamTask?.value
             capture.stop()
             let feed = feedTask
@@ -616,7 +772,111 @@ final class AppState: ObservableObject {
             backend.resetStream()
             rawTranscript = ""
             cleanedTranscript = ""
+            prepareNextDictation()
         }
+    }
+
+    /// Runs the planner on a streaming partial (pure and cheap). The first
+    /// time it says this dictation will need the model, the model is warmed
+    /// in the background, so by the time the key is released the expensive
+    /// part of the model path is already done.
+    private func prepareModelIfNeeded(for partial: String) {
+        guard isRecording, !preparedThisRecording, CleanupMode.current == .fast else { return }
+        let normalized = TextNormalizer.normalizeSentenceSpacing(partial)
+        guard CleanupPlan.decide(normalized).needsModel else { return }
+        preparedThisRecording = true
+        let router = self.router
+        // Same mode as the clean-up that follows, so the prepared session's
+        // dictionary key matches (Fast gives the model no dictionary).
+        Task.detached(priority: .userInitiated) { await router.prepare(mode: .fast) }
+    }
+
+    /// Waits out the release tail (see ReleaseTail) and returns how long it
+    /// actually waited, in ms.
+    private func waitReleaseTail() async -> Int {
+        let tailStart = Date()
+        let recordingStartedAt = recordStart
+        while true {
+            let now = Date()
+            let sinceRelease = Int(now.timeIntervalSince(tailStart) * 1000)
+            let level = capture.speechLevel
+            let sinceSpeech = ReleaseTail.msSinceSpeech(now: now, buffersDelivered: level.buffersDelivered,
+                                                        lastBufferAt: level.lastBufferAt,
+                                                        lastSpeechAt: level.lastSpeechAt,
+                                                        recordingStartedAt: recordingStartedAt)
+            if ReleaseTail.shouldEnd(msSinceRelease: sinceRelease, msSinceSpeech: sinceSpeech) || Task.isCancelled {
+                return sinceRelease
+            }
+            try? await Task.sleep(nanoseconds: UInt64(ReleaseTail.pollMs) * 1_000_000)
+        }
+    }
+
+    /// What the listening pill tells the person about finishing.
+    private var listeningEnd: ListeningEnd {
+        currentMode == .hotkey ? hotkeys.listeningEnd : .release
+    }
+
+    /// The text of the last dictation, for "Paste last dictation again".
+    /// In memory only: never written anywhere, gone when the app quits.
+    @Published private(set) var lastDictationText: String?
+
+    /// The usage row waits for the landed check (it finishes within about
+    /// 0.8 s of the paste) so it can record `paste_check`; the dictation
+    /// itself does not. On not_landed the pill says so, unless a new
+    /// dictation has started.
+    private func logAfterPasteCheck(_ check: Task<PasteCheck.Outcome, Never>?,
+                                    _ write: @escaping @MainActor (String?) -> Void) {
+        guard let check else { write(nil); return }
+        Task { @MainActor [weak self] in
+            let outcome = await check.value
+            write(outcome.rawValue)
+            guard let self, outcome == .notLanded, !self.isRecording, self.currentMode != .window else { return }
+            self.pill.show(.pasteNotLanded)
+        }
+    }
+
+    /// Menu bar: put the last dictation in again, where the cursor is now.
+    func pasteLastDictationAgain() {
+        guard let text = lastDictationText, !isRecording else { return }
+        let trusted = accessibility.isTrusted
+        // Saved now so the full snapshot has the menu-closing pause to finish.
+        let saved = trusted ? ClipboardSave.begin() : nil
+        Task { @MainActor in
+            // Let the menu close and focus settle back on the app first.
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let insertion = await TextInserter.insert(text, accessibilityTrusted: trusted, clipboard: saved)
+            switch insertion.outcome {
+            case .inserted: pill.show(.inserted)
+            case .copiedOnly, .focusLost: pill.show(.copiedOnly)
+            }
+            if let check = insertion.pasteCheck, await check.value == .notLanded {
+                pill.show(.pasteNotLanded)
+            }
+        }
+    }
+
+    /// Ends the recording after the key is released, and returns how long it
+    /// waited in ms. Default: the short flush (see ReleaseFlush): keep only
+    /// the audio already in flight, at most 100 ms. The hidden setting
+    /// `releaseTailMode = quiet` brings back the wait-for-quiet tail.
+    private func waitAfterRelease() async -> Int {
+        if ReleaseFlush.mode() == .quiet { return await waitReleaseTail() }
+        let releasedAt = Date()
+        while true {
+            let sinceRelease = Int(Date().timeIntervalSince(releasedAt) * 1000)
+            let arrived = capture.speechLevel.lastBufferAt.map { $0 > releasedAt } ?? false
+            if ReleaseFlush.shouldEnd(msSinceRelease: sinceRelease, bufferSinceRelease: arrived) || Task.isCancelled {
+                return sinceRelease
+            }
+            try? await Task.sleep(nanoseconds: UInt64(ReleaseFlush.pollMs) * 1_000_000)
+        }
+    }
+
+    /// Shows "Learned: <term>" only when the pill has nothing else to say:
+    /// no dictation, clean-up, meeting or update in progress.
+    private func showLearnedIfFree(_ term: String) {
+        guard !isRecording, !isStopping, phase != .cleaning, !meetings.isRecording, !isInstallingUpdate else { return }
+        pill.show(.learned(term: term))
     }
 
     private func stopRecording() {
@@ -631,6 +891,12 @@ final class AppState: ObservableObject {
         guard isRecording else { return }
         isStopping = true
         phase = .cleaning
+        // The pop goes the instant the key is let go, before any decoding,
+        // and the bars stop: the mic is about to close.
+        if currentMode != .window {
+            if listeningShown { DictationSounds.playStop() }
+            pill.stopLevelMeter()
+        }
         // Fire and forget, alongside the cleanup: the phrase list and the
         // voice profiles are refreshed at every Stop so an edit made on the
         // settings page this morning is live this afternoon, with no relaunch
@@ -638,18 +904,55 @@ final class AppState: ObservableObject {
         refreshFromFlow(reason: "stop")
         let mode = currentMode
         let stopPressedAt = Date()
+        let cleanupMode = CleanupMode.current
+        let snapshotTask = focusContextTask
+        let appBundleID = keyDownApp
+        let router = self.router
+        // Start the model now if it is going to be needed, on the text the
+        // pill is showing, in parallel with the release tail, the engine
+        // stop, the final pass and the batch re-check (about 600 ms that the
+        // model used to wait behind). If the final text comes out the same,
+        // its answer is used as is; if not, it is cancelled and the normal
+        // path runs on the final text. It returns a result and nothing else:
+        // only this pipeline, behind its generation guards, inserts text.
+        speculativeCleanup?.cancel()
+        speculativeCleanup = nil
+        var speculativeInput: String?
+        if cleanupMode == .fast {
+            let partial = TextNormalizer.normalizeSentenceSpacing(rawTranscript)
+            if !partial.isEmpty, CleanupPlan.decide(partial).needsModel {
+                speculativeInput = partial
+                speculativeCleanup = Task.detached(priority: .userInitiated) {
+                    let snapshot = await snapshotTask?.value
+                    guard !Task.isCancelled else {
+                        return CleanupResult(text: partial, backendName: "-", fellBackToRaw: true, durationMs: 0)
+                    }
+                    return await router.clean(partial, context: snapshot?.before, mode: cleanupMode,
+                                              screenTerms: snapshot?.screenTerms ?? [])
+                }
+            }
+        }
+        let speculative = speculativeCleanup
         // Snapshot the handles now; the watchdog or a later dictation may
         // replace the fields while this pipeline is still awaiting.
         let streamTask = streamStartTask
+        let startTask = captureStartTask
         captureStartTask = nil
         streamStartTask = nil
-
-        if mode != .window {
-            pill.update(.cleaning)
-        }
+        let keyDownAt = recordStart
+        let token = dictationToken
 
         let generation = UUID()
         stopGeneration = generation
+        // Most dictations are typed well inside 250 ms of the release, so the
+        // pill keeps the last words up and only says "Working…" if the text
+        // is not in by then.
+        if mode != .window {
+            DispatchQueue.main.asyncAfter(deadline: .now() + PillTiming.workingAfter) { [weak self] in
+                guard let self, self.stopGeneration == generation, self.phase == .cleaning else { return }
+                self.pill.show(.cleaning)
+            }
+        }
         // Short, stable handle for this dictation so the six stage lines in
         // app.log can be read as one run.
         let dictationID = String(generation.uuidString.prefix(8))
@@ -681,9 +984,13 @@ final class AppState: ObservableObject {
                 // dictation after it stalled in the same place.
                 self.stopTask?.cancel()
                 self.stopTask = nil
+                self.speculativeCleanup?.cancel()
+                self.speculativeCleanup = nil
                 self.capture.stop()
                 self.backend.resetStream()
                 self.feedTask = nil
+                self.dictationToken = nil
+                self.prepareNextDictation()
                 self.phase = .error("Cleanup took too long; please try again")
                 self.isStopping = false
                 if mode != .window {
@@ -695,11 +1002,17 @@ final class AppState: ObservableObject {
 
         stopTask = Task {
             defer {
+                // An unused or abandoned speculative clean-up must not keep
+                // the model busy for the next dictation.
+                speculative?.cancel()
+                if speculativeCleanup == speculative { speculativeCleanup = nil }
                 if stopGeneration == generation {
                     isStopping = false
                     stopTask = nil
                     watchdogTask?.cancel()
                     watchdogTask = nil
+                    if dictationToken == token { dictationToken = nil }
+                    prepareNextDictation()
                 }
             }
             /// False once the watchdog has abandoned this stop or a newer
@@ -707,13 +1020,15 @@ final class AppState: ObservableObject {
             /// state or, above all, insert text.
             @MainActor func current() -> Bool { stopGeneration == generation && !Task.isCancelled }
 
-            // Let the engine and the streaming session finish coming up (or
-            // fail) before tearing them down; see streamStartTask's comment.
+            // Let the engine come up (or fail) before closing it. The
+            // streaming session is only the live preview now, so a session
+            // that failed to start costs the preview, never the dictation.
             do {
-                if let streamTask { try await streamTask.value }
+                if let startTask { _ = try await startTask.value }
             } catch {
                 guard current() else { return }
                 capture.stop()
+                backend.resetStream()
                 phase = .error(error.localizedDescription)
                 if mode != .window {
                     pill.show(.failed(error.localizedDescription))
@@ -722,8 +1037,36 @@ final class AppState: ObservableObject {
                 return
             }
             guard current() else { return }
-            try? await Task.sleep(nanoseconds: Self.releaseTailNanoseconds)
+            // Freeze where the text must go: the frontmost app and focused
+            // field at key-up, with the caret character for the leading
+            // space and the field text for the landed check (Accessibility,
+            // capped at 0.5 s, alongside the flush and the decode). The
+            // person's clipboard is saved now too, so the paste does not
+            // wait on it.
+            let targetTask: Task<PasteTarget, Never>? = (mode != .window && accessibility.isTrusted)
+                ? PasteTarget.freeze()
+                : nil
+            let savedClipboard: ClipboardSave? = targetTask != nil ? ClipboardSave.begin() : nil
+            let tailMs = await waitAfterRelease()
             guard current() else { return }
+            func totalMs() -> Int { Int(Date().timeIntervalSince(stopPressedAt) * 1000) }
+            let appKind = AppKind.from(bundleID: appBundleID).rawValue
+            let startMs = DictationTiming.startMs(keyDownAt: keyDownAt, firstBufferAt: capture.firstBufferAt)
+            var decodeMs: Int?
+            var boosted: Bool?
+            var boostMs: Int?
+            let usedKey = mode == .hotkey ? hotkeys.currentKey.rawValue : nil
+            let usedStyle = mode == .hotkey ? hotkeys.currentStyle.rawValue : nil
+            /// What every usage row from here on knows, whatever its outcome.
+            func extras(path: String? = nil, contextTerms: Int? = nil, namesFixed: Int? = nil,
+                        caretFit: String? = nil) -> UsageLog.Extras {
+                UsageLog.Extras(totalMs: totalMs(), tailMs: tailMs, cleanupPath: path,
+                                app: appBundleID, appKind: appKind, contextTerms: contextTerms,
+                                namesFixed: namesFixed, caretFit: caretFit,
+                                startMs: startMs, decodeMs: decodeMs,
+                                key: usedKey, pressStyle: usedStyle,
+                                boosted: boosted, boostMs: boostMs)
+            }
             let audioSeconds = capture.capturedSeconds
             let deviceName = capture.activeDevice?.name ?? "?"
             // A capture that gave up on a silent device logs both names, so
@@ -732,126 +1075,75 @@ final class AppState: ObservableObject {
             let silentSwitch = capture.silentDeviceSwitch
             let deviceLabel = silentSwitch.map { "\($0.from) → \($0.to)" } ?? deviceName
 
-            // Closing the mic is now two calls: stop() returns straight away
-            // having finished the stream continuation (which is what ends the
-            // feed task), and stopAndWait gives the CoreAudio teardown a
-            // bounded two seconds to actually release the hardware. Neither
-            // blocks the main actor. The old single blocking capture.stop()
-            // on the main actor, racing the reconfigure task, is one of the
-            // two places the stop pipeline was seen to wedge.
+            // Close the mic now. stop() is synchronous about the part that
+            // matters here (the stream continuation finishes, which ends the
+            // drain below); the CoreAudio teardown runs on its own, alongside
+            // the decode, never in front of it. The next engine is prepared
+            // once it has finished (prepareNextDictation queues behind it).
             capture.stop()
-            await capture.stopAndWait(timeout: Self.captureTeardownTimeout)
-            trace("engine_stopped")
-            guard current() else { return }
+            Task.detached { [capture] in
+                await capture.stopAndWait(timeout: Self.captureTeardownTimeout)
+            }
+            trace("mic_closed")
 
             let feed = feedTask
             feedTask = nil
-            guard let feed else {
-                // No streaming session was ever started, so there is nothing
-                // to finish and finishStream() would only throw.
-                phase = .done
-                if mode != .window {
-                    pill.show(.discarded)
-                    hotkeys.reset()
-                }
-                return
-            }
-            // The retained samples are only needed for the silence guard and
-            // the batch re-check, so a drain that will not finish is skipped
-            // rather than waited on. The streaming transcript is unaffected.
+            // Every sample the person said, for the final pass and the
+            // guards. A drain that will not finish is skipped rather than
+            // waited on; the dictation then falls back to the streaming final.
             var captured: [Float]?
-            do {
-                captured = try await withHardTimeout(seconds: Self.feedDrainTimeout) { await feed.value }
-            } catch {
-                captured = nil
-                FileHandle.standardError.write(Data("[stop] capture drain did not finish within \(Int(Self.feedDrainTimeout))s; skipping the silence guard and batch re-check\n".utf8))
+            if let feed {
+                do {
+                    captured = try await withHardTimeout(seconds: Self.feedDrainTimeout) { await feed.value }
+                } catch {
+                    captured = nil
+                    FileHandle.standardError.write(Data("[stop] capture drain did not finish within \(Int(Self.feedDrainTimeout))s; using the streaming final\n".utf8))
+                }
             }
             guard current() else { return }
+            // The words the pill was showing: the fallback if the final pass
+            // fails, and the other half of the word-floor check.
+            let partial = rawTranscript
             let sttT0 = Date()
-            // The capture stream has drained, so every real sample is in
-            // before this: 600 ms of silence on the end is what makes the
-            // sliding window commit the last words instead of leaving
-            // them volatile forever. The pad and the final pass are one
-            // bounded stage -- finishStream had no timeout at all, and a
-            // stop that hung in it left the pill on "Cleaning…" until the
-            // app was force-quit.
+
+            // Clips of two minutes or less: one batch pass over the whole clip
+            // is the final text. The streaming session is not finished (that
+            // was the first of the two decodes this used to run); it is thrown
+            // away in the background. Longer clips, or a drain that timed out,
+            // keep the old path: 600 ms of silence and finishStream.
+            let useBatch = captured != nil && FinalPass.usesBatch(audioSeconds: audioSeconds)
             var finished: String?
             var finishStalled = false
-            do {
-                finished = try await withHardTimeout(seconds: Self.finishStreamTimeout) { [backend] in
-                    try? await backend.feed(samples: TranscriptChoice.silencePad())
-                    return try await backend.finishStream()
-                }
-            } catch {
-                finishStalled = true
-                if case CleanupError.timedOut = error {
-                    FileHandle.standardError.write(Data("[stt] finishStream timed out; using partial\n".utf8))
-                } else {
-                    FileHandle.standardError.write(Data("[stt] finishStream failed (\(error.localizedDescription)); using partial\n".utf8))
-                }
-                // The stuck manager must not survive into the next
-                // dictation, or that one hangs in the same place.
+            var sttFinishMs: Int?
+            if useBatch {
                 backend.resetStream()
-            }
-            let sttFinishMs = Int(Date().timeIntervalSince(sttT0) * 1000)
-            trace("stt_finished")
-            guard current() else { return }
-            // stt_ms is what it always claimed to be in its comment and now
-            // actually is: stop-press to final text, which is the number the
-            // person experiences. It covers the 400 ms release tail, the
-            // stream drain and the bounded final pass, so it reads a few
-            // hundred ms higher than rows written before the stop pipeline
-            // was broken into stages. stt_finish_ms is the final pass alone.
-            let sttMs = Int(Date().timeIntervalSince(stopPressedAt) * 1000)
-
-            // The words the pill has been showing are a real transcript,
-            // so a stalled final pass falls back to them instead of
-            // losing the dictation. Nil means there is nothing at all.
-            var rawSourceFound = StopPipeline.rawText(finished: finished, partial: rawTranscript)
-            // The streaming decoder heard nothing, but the audio may still be there: 9 of the
-            // 12 dictations lost on Niall's Mac from 15 Sep to 20 Oct 2026 were thrown away
-            // here, several of them 3 to 5 seconds of speech and four during an AirPods to
-            // built-in microphone switch. The batch decoder reads the whole retained buffer,
-            // so it gets one bounded try before the dictation is given up.
-            if rawSourceFound == nil, let captured,
-               captured.count >= Self.minimumSamplesForTranscription,
-               Self.rms(of: captured) >= Self.silenceRmsThreshold {
+            } else {
                 do {
-                    let rescued = try await withTimeout(seconds: TranscriptChoice.batchTimeoutSeconds) {
-                        [backend, captured] in
-                        try await backend.transcribeFileWithConfidence(samples: captured)
+                    finished = try await withHardTimeout(seconds: Self.finishStreamTimeout) { [backend] in
+                        try? await backend.feed(samples: TranscriptChoice.silencePad())
+                        return try await backend.finishStream()
                     }
-                    let text = rescued.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    FileHandle.standardError.write(Data("[stt] streaming heard nothing; batch pass found \(text.split(whereSeparator: \.isWhitespace).count) words (confidence=\(rescued.confidence))\n".utf8))
-                    if !text.isEmpty { rawSourceFound = text }
                 } catch {
-                    FileHandle.standardError.write(Data("[stt] streaming heard nothing and the batch rescue failed: \(error)\n".utf8))
+                    finishStalled = true
+                    if case CleanupError.timedOut = error {
+                        FileHandle.standardError.write(Data("[stt] finishStream timed out; using partial\n".utf8))
+                    } else {
+                        FileHandle.standardError.write(Data("[stt] finishStream failed (\(error.localizedDescription)); using partial\n".utf8))
+                    }
+                    // The stuck manager must not survive into the next
+                    // dictation, or that one hangs in the same place.
+                    backend.resetStream()
                 }
+                sttFinishMs = Int(Date().timeIntervalSince(sttT0) * 1000)
+                trace("stt_finished")
                 guard current() else { return }
             }
-            guard let rawSource = rawSourceFound else {
-                rawTranscript = ""
-                cleanedTranscript = ""
-                phase = .done
-                if mode != .window {
-                    pill.show(finishStalled ? .failed("speech engine stalled, try again") : .discarded)
-                    hotkeys.reset()
-                }
-                UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
-                                rawChars: 0, cleanedChars: 0,
-                                sttMs: sttMs, cleanupMs: 0, cleanupBackend: "-",
-                                rawText: "", cleanedText: "",
-                                inputDevice: deviceLabel,
-                                outcome: finishStalled ? "stt_stalled" : "discard_empty",
-                                sttFinishMs: sttFinishMs)
-                return
-            }
-            var raw = TextNormalizer.normalizeSentenceSpacing(rawSource)
 
             let rms = captured.map { Self.rms(of: $0) }
             if let rms, let captured,
                rms < Self.silenceRmsThreshold || captured.count < Self.minimumSamplesForTranscription {
                 FileHandle.standardError.write(Data("[stt] discarding near-silent/too-short capture (rms=\(rms), samples=\(captured.count), device=\(deviceLabel))\n".utf8))
+                let heard = TextNormalizer.normalizeSentenceSpacing(finished ?? partial)
                 rawTranscript = ""
                 cleanedTranscript = ""
                 phase = .done
@@ -865,31 +1157,29 @@ final class AppState: ObservableObject {
                     hotkeys.reset()
                 }
                 UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
-                                rawChars: raw.count, cleanedChars: 0,
-                                sttMs: sttMs, cleanupMs: 0, cleanupBackend: "-",
-                                rawText: raw, cleanedText: "",
+                                rawChars: heard.count, cleanedChars: 0,
+                                sttMs: Int(Date().timeIntervalSince(stopPressedAt) * 1000), cleanupMs: 0, cleanupBackend: "-",
+                                rawText: heard, cleanedText: "",
                                 rms: Double(rms), inputDevice: deviceLabel, outcome: "discard_silence",
-                                sttFinishMs: sttFinishMs)
+                                sttFinishMs: sttFinishMs, extras: extras())
                 return
             }
 
             var sttConfidence: Double?
-            var batchMs: Int?
-
-            // One batch pass, for two jobs. The full retained buffer goes
-            // through the batch decoder for any dictation of two minutes
-            // or less: it never had a sliding window, so it cannot have
-            // lost the tail the way streaming can. For a short clip the
-            // same pass also scores the confidence that decides whether
-            // to discard the clip entirely. One decode, never two.
-            if let captured, audioSeconds <= TranscriptChoice.batchRecheckMaxSeconds {
-                var batchText: String?
-                let batchT0 = Date()
+            var batchText: String?
+            var decodeStalled = false
+            if useBatch, let captured {
+                let decodeT0 = Date()
                 do {
-                    let batch = try await withTimeout(seconds: TranscriptChoice.batchTimeoutSeconds) {
-                        [backend, captured] in
-                        try await backend.transcribeFileWithConfidence(samples: captured)
-                    }
+                    // Boosting is checked here, not at key-down: until the
+                    // booster is ready (or with the setting off) the pass
+                    // runs plain.
+                    let wordBooster = BoostSetting.isEnabled() ? booster.ready : nil
+                    let batch = try await FinalPass.decode(samples: captured, backend: backend,
+                                                           booster: wordBooster)
+                    decodeMs = Int(Date().timeIntervalSince(decodeT0) * 1000)
+                    boosted = batch.boosted
+                    boostMs = batch.boostMs
                     guard current() else { return }
                     sttConfidence = Double(batch.confidence)
                     // One or two words at low confidence is the accidental tap ("Thank you.")
@@ -898,7 +1188,7 @@ final class AppState: ObservableObject {
                     if audioSeconds < Self.shortClipSecondsThreshold,
                        batch.confidence < Self.minimumBatchConfidence,
                        batch.text.split(whereSeparator: \.isWhitespace).count <= 2 {
-                        FileHandle.standardError.write(Data("[stt] discarding low-confidence short clip (confidence=\(batch.confidence), text=\"\(batch.text)\")\n".utf8))
+                        FileHandle.standardError.write(Data("[stt] discarding low-confidence short clip (confidence=\(batch.confidence), words=\(TranscriptChoice.wordCount(batch.text)))\n".utf8))
                         rawTranscript = ""
                         cleanedTranscript = ""
                         phase = .done
@@ -908,27 +1198,56 @@ final class AppState: ObservableObject {
                         }
                         UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
                                         rawChars: batch.text.count, cleanedChars: 0,
-                                        sttMs: sttMs, cleanupMs: 0, cleanupBackend: "-",
+                                        sttMs: Int(Date().timeIntervalSince(stopPressedAt) * 1000), cleanupMs: 0,
+                                        cleanupBackend: "-",
                                         rawText: batch.text, cleanedText: "",
                                         sttConfidence: sttConfidence, rms: rms.map(Double.init),
                                         inputDevice: deviceLabel, outcome: "discard_low_confidence",
-                                        sttFinishMs: sttFinishMs,
-                                        batchMs: Int(Date().timeIntervalSince(batchT0) * 1000))
+                                        batchMs: decodeMs, extras: extras())
                         return
                     }
                     batchText = TextNormalizer.normalizeSentenceSpacing(batch.text)
                 } catch {
-                    // A failed or timed-out batch pass must never break a
-                    // dictation: the streaming text stands.
-                    FileHandle.standardError.write(Data("[stt] batch pass failed, keeping the streaming result: \(error)\n".utf8))
+                    decodeMs = Int(Date().timeIntervalSince(decodeT0) * 1000)
+                    if case CleanupError.timedOut = error { decodeStalled = true }
+                    // A failed or timed-out final pass must never lose a
+                    // dictation: the last streaming partial stands in.
+                    FileHandle.standardError.write(Data("[stt] final pass failed, using the last partial: \(error.localizedDescription)\n".utf8))
                 }
-                batchMs = Int(Date().timeIntervalSince(batchT0) * 1000)
-                trace("batch")
-                let choice = TranscriptChoice.choose(streaming: raw, batch: batchText)
-                FileHandle.standardError.write(Data((TranscriptChoice.logLine(choice) + "\n").utf8))
-                raw = choice.text
+                trace("decode")
+                guard current() else { return }
             }
+            let batchMs = decodeMs
+            // stt_ms: key release to final text, the number the person feels.
+            let sttMs = Int(Date().timeIntervalSince(stopPressedAt) * 1000)
 
+            let chosen: (text: String, source: String)?
+            if useBatch {
+                chosen = FinalPass.choose(batch: batchText, partial: partial).map { ($0.text, $0.source.rawValue) }
+            } else {
+                chosen = StopPipeline.rawText(finished: finished, partial: partial).map { ($0, "streaming") }
+            }
+            guard let chosen else {
+                rawTranscript = ""
+                cleanedTranscript = ""
+                phase = .done
+                let stalled = finishStalled || decodeStalled
+                if mode != .window {
+                    pill.show(stalled ? .failed("speech engine stalled, try again") : .discarded)
+                    hotkeys.reset()
+                }
+                UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
+                                rawChars: 0, cleanedChars: 0,
+                                sttMs: sttMs, cleanupMs: 0, cleanupBackend: "-",
+                                rawText: "", cleanedText: "",
+                                sttConfidence: sttConfidence, rms: rms.map(Double.init),
+                                inputDevice: deviceLabel,
+                                outcome: stalled ? "stt_stalled" : "discard_empty",
+                                sttFinishMs: sttFinishMs, batchMs: batchMs, extras: extras())
+                return
+            }
+            FileHandle.standardError.write(Data("[stt] final text from \(chosen.source): \(TranscriptChoice.wordCount(chosen.text)) words (partial had \(TranscriptChoice.wordCount(partial)))\n".utf8))
+            var raw = TextNormalizer.normalizeSentenceSpacing(chosen.text)
             rawTranscript = raw
 
             // Snippets: a deterministic, pre-cleanup shortcut. If the raw
@@ -945,35 +1264,70 @@ final class AppState: ObservableObject {
                 phase = .done
 
                 var insertMs: Int?
+                var check: Task<PasteCheck.Outcome, Never>?
                 if mode != .window {
                     let insertT0 = Date()
-                    let outcome = await TextInserter.insert(snippetText, accessibilityTrusted: accessibility.isTrusted)
+                    let insertion = await TextInserter.insert(snippetText, accessibilityTrusted: accessibility.isTrusted,
+                                                              target: targetTask, clipboard: savedClipboard)
                     insertMs = Int(Date().timeIntervalSince(insertT0) * 1000)
-                    switch outcome {
+                    check = insertion.pasteCheck
+                    lastDictationText = snippetText
+                    switch insertion.outcome {
                     case .inserted:
                         pill.show(.inserted)
                         CorrectionLearner.observe(insertedText: snippetText)
-                    case .copiedOnly:
+                    case .copiedOnly, .focusLost:
                         pill.show(.copiedOnly)
                     }
                 }
 
-                UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
-                                rawChars: raw.count, cleanedChars: snippetText.count,
-                                sttMs: sttMs, cleanupMs: 0, cleanupBackend: "snippet",
-                                rawText: raw, cleanedText: snippetText,
-                                sttConfidence: sttConfidence, rms: rms.map(Double.init),
-                                inputDevice: deviceLabel, outcome: "snippet",
-                                sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs)
+                let snippetExtras = extras(path: "snippet")
+                logAfterPasteCheck(check) { pasteCheck in
+                    var ex = snippetExtras
+                    ex.pasteCheck = pasteCheck
+                    UsageLog.append(mode: mode.rawValue, audioSeconds: audioSeconds,
+                                    rawChars: raw.count, cleanedChars: snippetText.count,
+                                    sttMs: sttMs, cleanupMs: 0, cleanupBackend: "snippet",
+                                    rawText: raw, cleanedText: snippetText,
+                                    sttConfidence: sttConfidence, rms: rms.map(Double.init),
+                                    inputDevice: deviceLabel, outcome: "snippet",
+                                    sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
+                                    extras: ex)
+                }
                 return
             }
 
-            let focusContext = await focusContextTask?.value ?? nil
+            // The key-down snapshot finished long ago (it is capped at 0.6 s
+            // and started when the key went down).
+            let snapshot = await snapshotTask?.value
             guard current() else { return }
-            let cleanResult = await router.clean(raw, context: focusContext)
+            let screenTerms = snapshot?.screenTerms ?? []
+            let cleanResult: CleanupResult
+            if let speculative, let speculativeInput, speculativeInput == raw {
+                // The final text is exactly what the early start was given,
+                // so its answer is this dictation's answer.
+                var result = await speculative.value
+                result.path = "model_speculative"
+                cleanResult = result
+            } else {
+                speculative?.cancel()
+                cleanResult = await router.clean(raw, context: snapshot?.before, mode: cleanupMode,
+                                                 screenTerms: screenTerms)
+            }
             trace("cleanup")
             guard current() else { return }
-            let cleanedText = TextNormalizer.normalizeSentenceSpacing(cleanResult.text)
+            var cleanedText = TextNormalizer.normalizeSentenceSpacing(cleanResult.text)
+            // Fit the text to where it lands (hotkey dictations only: window
+            // mode shows it in our own window, where there is no sentence to
+            // fit into).
+            var caretFit: String?
+            if mode != .window {
+                let fit = CaretFit.adjust(cleanedText, before: snapshot?.before, after: snapshot?.after,
+                                          terms: UserLexicon.shared.dictionary + screenTerms,
+                                          isKnownWord: SpellCheck.isKnownWord)
+                cleanedText = fit.text
+                caretFit = fit.code
+            }
             cleanedTranscript = cleanedText
             cleanupBackendName = cleanResult.backendName
             lastSttMs = sttMs
@@ -989,11 +1343,15 @@ final class AppState: ObservableObject {
             // to be silently mislabeled "inserted" in the log.
             var loggedOutcome = "window"
             var insertMs: Int?
+            var check: Task<PasteCheck.Outcome, Never>?
             if mode != .window {
                 let insertT0 = Date()
-                let outcome = await TextInserter.insert(cleanedText, accessibilityTrusted: accessibility.isTrusted)
+                let insertion = await TextInserter.insert(cleanedText, accessibilityTrusted: accessibility.isTrusted,
+                                                          target: targetTask, clipboard: savedClipboard)
                 insertMs = Int(Date().timeIntervalSince(insertT0) * 1000)
-                switch outcome {
+                check = insertion.pasteCheck
+                lastDictationText = cleanedText
+                switch insertion.outcome {
                 case .inserted:
                     pill.show(.inserted)
                     CorrectionLearner.observe(insertedText: cleanedText)
@@ -1001,9 +1359,19 @@ final class AppState: ObservableObject {
                 case .copiedOnly:
                     pill.show(.copiedOnly)
                     loggedOutcome = "copied_only"
+                case .focusLost:
+                    pill.show(.copiedOnly)
+                    loggedOutcome = "copied_focus_moved"
                 }
             }
 
+            var finalExtras = extras(path: cleanResult.path,
+                                     contextTerms: snapshot.map { $0.screenTerms.count },
+                                     namesFixed: cleanResult.namesFixed,
+                                     caretFit: caretFit)
+            let finalOutcome = loggedOutcome
+            logAfterPasteCheck(check) { pasteCheck in
+            finalExtras.pasteCheck = pasteCheck
             UsageLog.append(mode: mode.rawValue,
                             audioSeconds: audioSeconds,
                             rawChars: raw.count,
@@ -1016,8 +1384,10 @@ final class AppState: ObservableObject {
                             sttConfidence: sttConfidence,
                             rms: rms.map(Double.init),
                             inputDevice: deviceLabel,
-                            outcome: loggedOutcome,
-                            sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs)
+                            outcome: finalOutcome,
+                            sttFinishMs: sttFinishMs, batchMs: batchMs, insertMs: insertMs,
+                            extras: finalExtras)
+            }
             trace("inserted")
             // One stat per dictation, so a log that has outgrown its 5 MB
             // budget is rotated during a long-running session and not only at

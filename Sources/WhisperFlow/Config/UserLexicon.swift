@@ -91,6 +91,16 @@ final class UserLexicon: @unchecked Sendable {
 
     // MARK: - Dictionary
 
+    /// Posted after the user's dictionary words change, so the word booster
+    /// can rebuild its list.
+    static let dictionaryChanged = Notification.Name("WhisperFlowDictionaryChanged")
+
+    /// The user's own entries only (no built-ins), for the word booster.
+    var userStorage: Storage {
+        lock.lock(); defer { lock.unlock() }
+        return storage
+    }
+
     func addDictionaryWord(_ word: String) {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -100,6 +110,7 @@ final class UserLexicon: @unchecked Sendable {
         }
         lock.unlock()
         save()
+        NotificationCenter.default.post(name: Self.dictionaryChanged, object: nil)
     }
 
     func removeDictionaryWord(_ word: String) {
@@ -107,6 +118,7 @@ final class UserLexicon: @unchecked Sendable {
         storage.dictionary.removeAll { $0 == word }
         lock.unlock()
         save()
+        NotificationCenter.default.post(name: Self.dictionaryChanged, object: nil)
     }
 
     // MARK: - Corrections

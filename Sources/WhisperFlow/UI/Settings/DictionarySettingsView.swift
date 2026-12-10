@@ -138,7 +138,7 @@ struct DictionarySettingsView: View {
     private func phraseRow(_ phrase: FlowSettingsPhrase) -> some View {
         HStack {
             Text(phrase.phrase).frame(width: 200, alignment: .leading)
-            Text(phrase.heardAs.isEmpty ? "—" : phrase.heardAs.joined(separator: ", "))
+            Text(phrase.heardAs.isEmpty ? "None" : phrase.heardAs.joined(separator: ", "))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(phrase.scope == "team" ? "Everyone" : "Just me")

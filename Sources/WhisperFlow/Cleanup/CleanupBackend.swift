@@ -95,6 +95,8 @@ protocol CleanupBackend: Sendable {
     ///     spelling reference only — never echoed into the output. Captured
     ///     once at recording start (see AppState.beginDictation).
     func clean(_ raw: String, dictionary: [String], context: String?) async throws -> String
+    /// See the default in the extension below.
+    func prepare(dictionary: [String]) async
 }
 
 extension CleanupBackend {
@@ -107,4 +109,10 @@ extension CleanupBackend {
 
 extension CleanupBackend {
     func suggestedTimeoutSeconds() async -> UInt64 { 10 }
+
+    /// Optional: get ready for a `clean` that is probably coming, so it
+    /// answers faster. Called while the person is still speaking, the first
+    /// time the planner says this dictation will need the model. Must be
+    /// cheap to call when nothing comes of it. The default does nothing.
+    func prepare(dictionary: [String]) async {}
 }

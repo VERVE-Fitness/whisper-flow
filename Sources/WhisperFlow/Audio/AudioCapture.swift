@@ -102,12 +102,35 @@ final class AudioCapture: @unchecked Sendable {
     private var _capturedSeconds: Double = 0
     private var _buffersDelivered = 0
     private var _lastBufferAt: Date?
+    /// When the last buffer that held speech arrived (see
+    /// ReleaseTail.speechRmsThreshold). Read by the stop pipeline to end the
+    /// release tail as soon as the person has stopped talking.
+    private var _lastSpeechAt: Date?
     private var _activeDevice: AudioInputDevice?
     /// How many samples in this capture were not exactly 0.0.
     private var _nonZeroSamples = 0
     /// The silent-device switch is offered once per capture, no more.
     private var _silentSwitchAttempted = false
     private var _silentDeviceSwitch: (from: String, to: String)?
+    /// Which tap is allowed to deliver audio. Every installTap gets a fresh
+    /// id; only the tap of the engine that is actually recording counts and
+    /// yields. A tap left on a prepared engine, or one last callback from an
+    /// engine being torn down, can never leak audio into a newer capture.
+    private var _liveTapID = 0
+    private var _nextTapID = 0
+    /// When the first buffer of the current capture arrived (start_ms).
+    private var _firstBufferAt: Date?
+    /// RMS of the most recent buffer, for the level meter on the pill.
+    private var _lastBufferRms: Float = 0
+    /// An engine built ahead of time, between dictations: device pinned, tap
+    /// installed, format resolved and `prepare()` called, but NOT started, so
+    /// the microphone stays off (and the orange indicator with it) while the
+    /// app is idle. `start()` only has to start it.
+    private var _prepared: PreparedEngine?
+    /// Rebuilds of the prepared engine requested by its own configuration
+    /// change notifications, so a device that keeps posting them cannot keep
+    /// us rebuilding forever. Same budget as the live rebuilds.
+    private var _prepareBudget = RebuildBudget(maxAttempts: 3, window: 5.0)
 
     private func locked<T>(_ body: () -> T) -> T {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -119,6 +142,20 @@ final class AudioCapture: @unchecked Sendable {
     /// Total buffers delivered across the current capture (diagnostics + the
     /// `--capture-test` CLI mode).
     var buffersDelivered: Int { locked { _buffersDelivered } }
+
+    /// When the first buffer of the current capture arrived; nil until then.
+    var firstBufferAt: Date? { locked { _firstBufferAt } }
+    /// RMS of the most recent buffer of the current capture (0 when idle).
+    var currentLevel: Float { locked { _isActive ? _lastBufferRms : 0 } }
+    /// True when an engine is built and waiting for the next dictation.
+    var hasPreparedEngine: Bool { locked { _prepared != nil } }
+
+    /// What the release tail needs, read in one go under the lock: how many
+    /// buffers have arrived, when the last one did, and when the last one
+    /// with speech in it did.
+    var speechLevel: (buffersDelivered: Int, lastBufferAt: Date?, lastSpeechAt: Date?) {
+        locked { (_buffersDelivered, _buffersDelivered > 0 ? _lastBufferAt : nil, _lastSpeechAt) }
+    }
     /// The device the current/last capture actually recorded from (for the
     /// menu status line and the usage log).
     var activeDevice: AudioInputDevice? { locked { _activeDevice } }
@@ -156,6 +193,9 @@ final class AudioCapture: @unchecked Sendable {
     /// and short enough that the switch happens while the person is still
     /// talking, so the dictation survives.
     private static let silentDeviceWindow: Double = 1.0
+    /// Frames asked of the input tap per buffer. AVAudioEngine treats this as
+    /// a request, not a promise (see the capture test numbers in the README).
+    static let tapBufferFrames: AVAudioFrameCount = 4096
 
     /// Start capturing from the device `selection` resolves to. Returns a
     /// stream of 16 kHz mono Float32 chunks.
@@ -180,8 +220,11 @@ final class AudioCapture: @unchecked Sendable {
             _isReconfiguring = false
             _stallLogged = false
             _nonZeroSamples = 0
+            _lastSpeechAt = nil
             _silentSwitchAttempted = false
             _silentDeviceSwitch = nil
+            _firstBufferAt = nil
+            _lastBufferRms = 0
             return _generation
         }
 
@@ -190,7 +233,7 @@ final class AudioCapture: @unchecked Sendable {
         locked { _continuation = continuation }
 
         let engine: AVAudioEngine = try await Task.detached(priority: .userInitiated) { [self] in
-            try engineQueue.sync { try configureAndStart(selection: selection) }
+            try engineQueue.sync { try startPreparedOrFresh(selection: selection) }
         }.value
 
         locked {
@@ -227,9 +270,10 @@ final class AudioCapture: @unchecked Sendable {
         if !followsDefault {
             try Self.pin(device: device, to: input)
         }
-        let format = try installTap(on: input, deviceName: device.name)
+        let (format, tapID) = try installTap(on: input, deviceName: device.name)
 
         newEngine.prepare()
+        locked { _liveTapID = tapID }
         do {
             try newEngine.start()
         } catch {
@@ -263,11 +307,14 @@ final class AudioCapture: @unchecked Sendable {
         }
     }
 
-    /// Installs the tap and returns the input format it was installed with.
-    /// The converter and target format are captured by the tap closure as
-    /// constants -- the real-time thread never reads a field that
-    /// stop()/reconfigure could be replacing.
-    private func installTap(on input: AVAudioInputNode, deviceName: String) throws -> AVAudioFormat {
+    /// Installs the tap and returns the input format it was installed with,
+    /// plus the tap's id. The converter and target format are captured by the
+    /// tap closure as constants. The stream continuation is NOT: the tap reads
+    /// `_continuation` under the lock on every buffer, and only yields while
+    /// its id is `_liveTapID`, so a prepared engine's tap can be installed
+    /// long before the dictation that uses it, and a stale engine's tap stays
+    /// silent after stop()/reconfigure has moved on.
+    private func installTap(on input: AVAudioInputNode, deviceName: String) throws -> (AVAudioFormat, Int) {
         let inputFormat = input.outputFormat(forBus: 0)
         // A device mid-transition (Bluetooth profile switch, just-plugged USB
         // mic) can report 0 Hz / 0 channels. Installing a tap with that
@@ -285,9 +332,12 @@ final class AudioCapture: @unchecked Sendable {
               let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
             throw AudioCaptureError.converterCreationFailed
         }
-        let continuation = locked { _continuation }
+        let tapID: Int = locked {
+            _nextTapID += 1
+            return _nextTapID
+        }
 
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: Self.tapBufferFrames, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
             let ratio = Self.targetSampleRate / inputFormat.sampleRate
             let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up) + 32)
@@ -308,11 +358,26 @@ final class AudioCapture: @unchecked Sendable {
                   let channel = out.floatChannelData?[0] else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
             var nonZero = 0
-            for sample in samples where sample != 0 { nonZero += 1 }
+            var sumSquares: Float = 0
+            for sample in samples {
+                if sample != 0 { nonZero += 1 }
+                sumSquares += sample * sample
+            }
+            let bufferRms = (sumSquares / Float(samples.count)).squareRoot()
+            let isSpeech = bufferRms >= ReleaseTail.speechRmsThreshold
+            var continuation: AsyncStream<[Float]>.Continuation?
             let switchFrom: Int? = self.locked {
+                // A prepared engine that is not the live one, or an old
+                // engine's last callback during teardown: drop it.
+                guard self._liveTapID == tapID else { return nil }
+                continuation = self._continuation
+                if self._buffersDelivered == 0 { self._firstBufferAt = Date() }
+                self._lastBufferRms = bufferRms
                 self._capturedSeconds += Double(samples.count) / Self.targetSampleRate
                 self._buffersDelivered += 1
-                self._lastBufferAt = Date()
+                let now = Date()
+                self._lastBufferAt = now
+                if isSpeech { self._lastSpeechAt = now }
                 self._nonZeroSamples += nonZero
                 // Not one non-zero sample in a full second of audio: this
                 // device is not recording. Claim the switch here, under the
@@ -333,7 +398,7 @@ final class AudioCapture: @unchecked Sendable {
             // a tap that outlives stop() by a callback is harmless.
             continuation?.yield(samples)
         }
-        return inputFormat
+        return (inputFormat, tapID)
     }
 
     // MARK: - Configuration changes (device switched / format changed)
@@ -540,6 +605,137 @@ final class AudioCapture: @unchecked Sendable {
         }
     }
 
+    // MARK: - Prepared engine
+
+    /// Build an engine for `selection` and leave it ready, not running, so the
+    /// next `start()` only has to start it. Called at launch once the model is
+    /// loaded, after every dictation, and when the microphone choice changes.
+    /// Does nothing while a capture is running (the next idle moment rebuilds
+    /// it) or when the engine already prepared is for the same device. Never
+    /// starts the hardware.
+    func prepare(selection: InputDeviceSelection) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            engineQueue.async { [self] in
+                prepareOnQueue(selection: selection)
+                done.resume()
+            }
+        }
+    }
+
+    private func prepareOnQueue(selection: InputDeviceSelection) {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        guard !locked({ _isActive }) else { return }
+        let (device, followsDefault) = AudioDevices.resolve(selection)
+        guard let device else {
+            discardPreparedOnQueue()
+            return
+        }
+        guard PreparedEngine.shouldPrepare(isBluetooth: device.isBluetooth) else {
+            discardPreparedOnQueue()
+            captureNote("not preparing an idle engine on Bluetooth \"\(device.name)\": an open input holds the headset in call quality; this dictation builds its engine at key-down")
+            return
+        }
+        let key = PreparedEngine.key(deviceUID: device.uid, followsSystemDefault: followsDefault)
+        if locked({ _prepared?.key }) == key { return }
+        discardPreparedOnQueue()
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        do {
+            if !followsDefault { try Self.pin(device: device, to: input) }
+            let (_, tapID) = try installTap(on: input, deviceName: device.name)
+            engine.prepare()
+            let observer = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+            ) { [weak self] _ in
+                self?.preparedEngineChanged(key: key, selection: selection)
+            }
+            locked {
+                _prepared = PreparedEngine(engine: engine, key: key, tapID: tapID, device: device,
+                                           followsSystemDefault: followsDefault, observer: observer)
+            }
+            captureNote("prepared an idle engine on \"\(device.name)\" pinned=\(!followsDefault)")
+        } catch {
+            input.removeTap(onBus: 0)
+            captureNote("could not prepare an engine ahead of time (\(error.localizedDescription)); the next dictation builds one")
+        }
+    }
+
+    /// The prepared engine's device changed under it. Throw it away and, if
+    /// the budget allows, build a new one a second later, once the storm of
+    /// notifications that comes with a device change has passed.
+    private func preparedEngineChanged(key: String, selection: InputDeviceSelection) {
+        engineQueue.async { [self] in
+            guard locked({ _prepared?.key }) == key else { return }
+            discardPreparedOnQueue()
+            let allowed = locked { _prepareBudget.claim(now: Date()) }
+            captureNote("prepared engine's device changed; discarded\(allowed ? ", rebuilding in 1 s" : ", rebuild budget used")")
+            guard allowed else { return }
+            engineQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.prepareOnQueue(selection: selection)
+            }
+        }
+    }
+
+    /// Throw away the engine waiting for the next dictation, if there is one.
+    func discardPrepared() {
+        engineQueue.async { [self] in discardPreparedOnQueue() }
+    }
+
+    private func discardPreparedOnQueue() {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        let old: PreparedEngine? = locked {
+            let p = _prepared
+            _prepared = nil
+            return p
+        }
+        guard let old else { return }
+        NotificationCenter.default.removeObserver(old.observer)
+        old.engine.inputNode.removeTap(onBus: 0)
+        old.engine.stop()
+    }
+
+    /// Start the prepared engine if it is for the device `selection` resolves
+    /// to right now; otherwise (or if starting it fails) build a fresh one the
+    /// way every capture used to. MUST run on `engineQueue`.
+    private func startPreparedOrFresh(selection: InputDeviceSelection) throws -> AVAudioEngine {
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        let prepared: PreparedEngine? = locked {
+            let p = _prepared
+            _prepared = nil
+            return p
+        }
+        guard let prepared else { return try configureAndStart(selection: selection) }
+        NotificationCenter.default.removeObserver(prepared.observer)
+        let (device, followsDefault) = AudioDevices.resolve(selection)
+        let currentKey = device.map { PreparedEngine.key(deviceUID: $0.uid, followsSystemDefault: followsDefault) }
+        guard PreparedEngine.canUse(preparedKey: prepared.key, currentKey: currentKey) else {
+            prepared.engine.inputNode.removeTap(onBus: 0)
+            prepared.engine.stop()
+            captureNote("prepared engine was for another device; building a fresh one")
+            return try configureAndStart(selection: selection)
+        }
+        locked {
+            _activeDevice = prepared.device
+            _followsSystemDefault = prepared.followsSystemDefault
+            _liveTapID = prepared.tapID
+        }
+        do {
+            try prepared.engine.start()
+        } catch {
+            prepared.engine.inputNode.removeTap(onBus: 0)
+            prepared.engine.stop()
+            locked { _liveTapID = 0 }
+            captureNote("prepared engine would not start (\(error.localizedDescription)); building a fresh one")
+            return try configureAndStart(selection: selection)
+        }
+        locked {
+            _engine = prepared.engine
+            _inputFormat = prepared.engine.inputNode.outputFormat(forBus: 0)
+        }
+        captureNote("started the prepared engine on \"\(prepared.device.name)\"")
+        return prepared.engine
+    }
+
     // MARK: - Stop
 
     /// Stop capturing. Returns immediately -- nothing here blocks the caller,
@@ -558,6 +754,7 @@ final class AudioCapture: @unchecked Sendable {
             _isActive = false
             _generation += 1   // invalidates any in-flight reconfigure
             _teardownsPending += 1
+            _liveTapID = 0
         }
         removeConfigurationChangeObserver()
         // Finish, don't nil: the tap thread may still be inside one last
@@ -594,6 +791,54 @@ final class AudioCapture: @unchecked Sendable {
         captureLog.error("engine teardown exceeded \(timeout, privacy: .public)s; abandoned (engine leaked, UI released)")
     }
 }
+/// An engine built between dictations and waiting to be started.
+struct PreparedEngine {
+    /// Never on Bluetooth. An idle input unit on AirPods or a headset can
+    /// keep it in the low-quality call profile all day, even with no
+    /// dictation running. With the lid shut `.builtIn` falls back to the
+    /// system default, which is often AirPods, so this is a common case.
+    static func shouldPrepare(isBluetooth: Bool) -> Bool { !isBluetooth }
+
+    let engine: AVAudioEngine
+    let key: String
+    let tapID: Int
+    let device: AudioInputDevice
+    let followsSystemDefault: Bool
+    let observer: NSObjectProtocol
+
+    /// What the engine was built for: the device and whether it follows the
+    /// system default. A prepared engine is only used when the selection
+    /// resolves to exactly this again (a lid shut since, AirPods taken over
+    /// the default, another microphone picked in Settings all change it).
+    static func key(deviceUID: String, followsSystemDefault: Bool) -> String {
+        deviceUID + (followsSystemDefault ? "|default" : "|pinned")
+    }
+
+    static func canUse(preparedKey: String?, currentKey: String?) -> Bool {
+        guard let preparedKey, let currentKey else { return false }
+        return preparedKey == currentKey
+    }
+}
+
+/// At most `maxAttempts` claims per `window` seconds.
+struct RebuildBudget {
+    let maxAttempts: Int
+    let window: TimeInterval
+    private(set) var claims: [Date] = []
+
+    init(maxAttempts: Int, window: TimeInterval) {
+        self.maxAttempts = maxAttempts
+        self.window = window
+    }
+
+    mutating func claim(now: Date) -> Bool {
+        claims.removeAll { now.timeIntervalSince($0) >= window }
+        guard claims.count < maxAttempts else { return false }
+        claims.append(now)
+        return true
+    }
+}
+
 /// Load any audio file (WAV/AIFF/M4A/...) and convert it to 16 kHz mono Float32.
 func loadAudioFileAs16kMonoFloats(path: String) throws -> [Float] {
     let url = URL(fileURLWithPath: path)
