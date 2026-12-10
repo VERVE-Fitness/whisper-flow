@@ -18,6 +18,22 @@ final class ParakeetBackend: TranscriptionBackend, @unchecked Sendable {
     private var streamUpdatesTask: Task<Void, Never>?
     private var onPartial: (@Sendable (TranscriptionPartial) -> Void)?
 
+    /// The next dictation's streaming session, built in the background once
+    /// the previous one ends, so a key press does not pay for building it.
+    ///
+    /// Why a new session per dictation rather than one kept alive and reset:
+    /// FluidAudio 0.15.6's `SlidingWindowAsrManager` creates its audio input
+    /// stream once, in `init`, as a `let` (SlidingWindowAsrManager.swift
+    /// lines 16-17 and 73-75). `finish()` and `cancel()` call
+    /// `inputBuilder.finish()` (lines 231 and 319), which ends that stream for
+    /// good, and `reset()` (line 283) clears the transcript and window state
+    /// but neither recreates the stream nor drains buffers still queued in
+    /// it, so a reset session would either hear nothing or replay the tail
+    /// of the last dictation into the next one. Building ahead is the safe
+    /// version of the same saving.
+    private let warmLock = NSLock()
+    private var warmTask: Task<SlidingWindowAsrManager?, Never>?
+
     func prepare() async throws {
         try await prepare(onProgress: nil)
     }
@@ -55,13 +71,52 @@ final class ParakeetBackend: TranscriptionBackend, @unchecked Sendable {
 
     // MARK: - Streaming
 
+    /// Build the next streaming session in the background, if one is not
+    /// already built or being built. Fire and forget; safe to call often.
+    func prewarmStream() {
+        guard let models = asrModels else { return }
+        warmLock.lock(); defer { warmLock.unlock() }
+        guard warmTask == nil else { return }
+        warmTask = Task.detached(priority: .utility) {
+            try? await Self.buildStreamingSession(models: models)
+        }
+    }
+
+    /// True once a prepared session is waiting (or being built).
+    var hasWarmStream: Bool {
+        warmLock.lock(); defer { warmLock.unlock() }
+        return warmTask != nil
+    }
+
+    private func takeWarmTask() -> Task<SlidingWindowAsrManager?, Never>? {
+        warmLock.lock(); defer { warmLock.unlock() }
+        let task = warmTask
+        warmTask = nil
+        return task
+    }
+
+    private static func buildStreamingSession(models: AsrModels) async throws -> SlidingWindowAsrManager {
+        let manager = SlidingWindowAsrManager(config: .default)
+        try await manager.loadModels(models)
+        try await manager.startStreaming(source: .microphone)
+        return manager
+    }
+
     func startStream(onPartial: @escaping @Sendable (TranscriptionPartial) -> Void) async throws {
         guard let models = asrModels else { throw TranscriptionError.notPrepared }
         self.onPartial = onPartial
 
-        let manager = SlidingWindowAsrManager(config: .default)
-        try await manager.loadModels(models)
-        try await manager.startStreaming(source: .microphone)
+        // The prepared session if there is one (waiting for it if it is still
+        // being built, which is never slower than building one here), else
+        // the old way.
+        var prepared: SlidingWindowAsrManager?
+        if let warm = takeWarmTask() { prepared = await warm.value }
+        let manager: SlidingWindowAsrManager
+        if let prepared {
+            manager = prepared
+        } else {
+            manager = try await Self.buildStreamingSession(models: models)
+        }
         self.streamingManager = manager
 
         streamUpdatesTask = Task { [weak self] in

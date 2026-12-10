@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import UserNotifications
+import CoreAudio
 
 @main
 enum WhisperFlowMain {
@@ -52,7 +53,8 @@ enum WhisperFlowMain {
                 default: selection = .device(uid: args[i + 1])
                 }
             }
-            exit(runCLICaptureTest(seconds: seconds, selection: selection, transcribe: !args.contains("--no-stt")))
+            exit(runCLICaptureTest(seconds: seconds, selection: selection, transcribe: !args.contains("--no-stt"),
+                                   prepared: !args.contains("--fresh")))
         }
         if let idx = args.firstIndex(of: "--tap-test") {
             guard idx + 1 < args.count, let seconds = Double(args[idx + 1]) else {
@@ -399,7 +401,8 @@ private func runCLIListInputDevices() -> Int32 {
 /// verify device pinning and mid-recording device changes without a human
 /// holding a key: switch the system default input while this runs and the
 /// buffer count must keep climbing.
-private func runCLICaptureTest(seconds: Double, selection: InputDeviceSelection, transcribe: Bool) -> Int32 {
+private func runCLICaptureTest(seconds: Double, selection: InputDeviceSelection, transcribe: Bool,
+                               prepared: Bool = true) -> Int32 {
     // Not a semaphore: AudioCapture's stall watchdog is a main-run-loop
     // Timer, and blocking the main thread here would silence it -- the CLI
     // must exercise the same recovery path the app does.
@@ -409,9 +412,25 @@ private func runCLICaptureTest(seconds: Double, selection: InputDeviceSelection,
     Task {
         let capture = AudioCapture()
         do {
+            // The app's path since December 2026: an engine prepared while
+            // idle (built, tap installed, not running), then started on the
+            // key press. Report whether the prepared engine left the mic off.
+            let p0 = Date()
+            if prepared { await capture.prepare(selection: selection) }
+            let (resolved, _) = AudioDevices.resolve(selection)
+            let running = resolved.map { cliDeviceIsRunningSomewhere($0.id) } ?? false
+            print("prepared idle engine in \(String(format: "%.0f", Date().timeIntervalSince(p0) * 1000)) ms (prepared: \(capture.hasPreparedEngine), mic running while idle: \(running))")
             let t0 = Date()
             let stream = try await capture.start(selection: selection)
             print("capture started in \(String(format: "%.0f", Date().timeIntervalSince(t0) * 1000)) ms on \"\(capture.activeDevice?.name ?? "?")\"")
+            let firstBufferProbe = Task {
+                while capture.firstBufferAt == nil, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000)
+                }
+                if let first = capture.firstBufferAt {
+                    print("first buffer \(String(format: "%.0f", first.timeIntervalSince(t0) * 1000)) ms after the start call")
+                }
+            }
             let collector = Task { () -> [Float] in
                 var all: [Float] = []
                 for await chunk in stream { all.append(contentsOf: chunk) }
@@ -428,10 +447,12 @@ private func runCLICaptureTest(seconds: Double, selection: InputDeviceSelection,
             }
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             ticker.cancel()
+            firstBufferProbe.cancel()
             capture.stop()
             let samples = await collector.value
             let rms = samples.isEmpty ? 0 : (samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count)).squareRoot()
-            print("captured \(samples.count) samples (\(String(format: "%.2f", Double(samples.count) / AudioCapture.targetSampleRate))s), \(capture.buffersDelivered) buffers, rms=\(rms)")
+            let elapsed = max(0.001, Date().timeIntervalSince(t0))
+            print("captured \(samples.count) samples (\(String(format: "%.2f", Double(samples.count) / AudioCapture.targetSampleRate))s), \(capture.buffersDelivered) buffers (\(String(format: "%.1f", Double(capture.buffersDelivered) / elapsed)) per second, tap asked for \(AudioCapture.tapBufferFrames) frames), rms=\(rms)")
             if transcribe, samples.count > 4_800 {
                 let backend = ParakeetBackend()
                 try await backend.prepare()
@@ -449,6 +470,18 @@ private func runCLICaptureTest(seconds: Double, selection: InputDeviceSelection,
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
     return exitCode
+}
+
+/// True when some process has this device's IO running (what lights the
+/// orange microphone indicator for an input).
+private func cliDeviceIsRunningSomewhere(_ id: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                                             mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var value: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return false }
+    return value != 0
 }
 
 // MARK: - System audio tap diagnostics (CLI)

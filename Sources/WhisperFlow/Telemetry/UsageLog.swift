@@ -56,6 +56,8 @@ enum UsageLog {
         let names_fixed: Int?
         /// What CaretFit did: "none", "lower", "nostop" or "lower+nostop".
         let caret_fit: String?
+        /// Key-down to the first buffer of audio, in ms.
+        let start_ms: Int?
     }
 
     /// The December 2026 additions, grouped so call sites can fill in what
@@ -69,6 +71,7 @@ enum UsageLog {
         var contextTerms: Int?
         var namesFixed: Int?
         var caretFit: String?
+        var startMs: Int?
     }
 
     static var logURL: URL {
@@ -113,6 +116,23 @@ enum UsageLog {
                        inputDevice: String? = nil, outcome: String = "inserted",
                        sttFinishMs: Int? = nil, batchMs: Int? = nil, insertMs: Int? = nil,
                        extras: Extras = Extras()) {
+        let entry = makeEntry(mode: mode, audioSeconds: audioSeconds, rawChars: rawChars,
+                              cleanedChars: cleanedChars, sttMs: sttMs, cleanupMs: cleanupMs,
+                              cleanupBackend: cleanupBackend, rawText: rawText, cleanedText: cleanedText,
+                              sttConfidence: sttConfidence, rms: rms, inputDevice: inputDevice,
+                              outcome: outcome, sttFinishMs: sttFinishMs, batchMs: batchMs,
+                              insertMs: insertMs, extras: extras)
+        write(entry)
+    }
+
+    /// The row `append` writes, built without touching the disk (tests).
+    static func makeEntry(mode: String, audioSeconds: Double, rawChars: Int, cleanedChars: Int,
+                          sttMs: Int, cleanupMs: Int, cleanupBackend: String,
+                          rawText: String = "", cleanedText: String = "",
+                          sttConfidence: Double? = nil, rms: Double? = nil,
+                          inputDevice: String? = nil, outcome: String = "inserted",
+                          sttFinishMs: Int? = nil, batchMs: Int? = nil, insertMs: Int? = nil,
+                          extras: Extras = Extras()) -> Entry {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let entry = Entry(ts: iso.string(from: Date()), mode: mode, audio_seconds: audioSeconds,
@@ -124,7 +144,12 @@ enum UsageLog {
                           stt_finish_ms: sttFinishMs, batch_ms: batchMs, insert_ms: insertMs,
                           total_ms: extras.totalMs, tail_ms: extras.tailMs, cleanup_path: extras.cleanupPath,
                           app: extras.app, app_kind: extras.appKind, context_terms: extras.contextTerms,
-                          names_fixed: extras.namesFixed, caret_fit: extras.caretFit)
+                          names_fixed: extras.namesFixed, caret_fit: extras.caretFit,
+                          start_ms: extras.startMs)
+        return entry
+    }
+
+    private static func write(_ entry: Entry) {
         do {
             let dir = logURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

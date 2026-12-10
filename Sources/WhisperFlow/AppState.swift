@@ -142,6 +142,16 @@ final class AppState: ObservableObject {
     /// untouched, unclipped audio.
     private var feedTask: Task<[Float], Never>?
     private var recordStart: Date?
+    /// Identifies the dictation the mic is recording for, so a late "first
+    /// audio" signal from an abandoned one is ignored.
+    private var dictationToken: UUID?
+    /// False from key-down until the press has lasted 150 ms (hold), so an
+    /// accidental tap can be thrown away with no pill, no sound, no log row.
+    private var isConfirmed = false
+    /// When the first buffer of this dictation reached us.
+    private var firstAudioAt: Date?
+    /// The listening pill is up for this dictation.
+    private var listeningShown = false
     private var currentMode: DictationMode = .window
     private var accessibilityCancellable: AnyCancellable?
     /// Text before the caret in the target document, captured once at
@@ -392,9 +402,17 @@ final class AppState: ObservableObject {
                 self.pill.update(.meeting(elapsed: elapsed))
             }
 
-        hotkeys.onStart = { [weak self] in
+        hotkeys.onPress = { [weak self] in
             guard let self, self.accessibility.isTrusted, self.canRecord else { return }
-            self.beginDictation(mode: .hotkey)
+            self.beginDictation(mode: .hotkey, confirmed: false)
+        }
+        hotkeys.onStart = { [weak self] in
+            guard let self, self.isRecording, self.currentMode == .hotkey else { return }
+            self.confirmDictation()
+        }
+        hotkeys.onDiscard = { [weak self] in
+            guard let self, self.isRecording, self.currentMode == .hotkey, !self.isConfirmed else { return }
+            self.cancelDictation()
         }
         hotkeys.onFinish = { [weak self] in
             guard let self else { return }
@@ -419,10 +437,23 @@ final class AppState: ObservableObject {
                     }
                 }
                 self.phase = .idle
+                // Ready the next dictation: a streaming session and a
+                // microphone engine, both built and waiting, neither running.
+                self.prepareNextDictation()
             } catch {
                 self.phase = .error("model load failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Builds what the next key press needs, in the background: the next
+    /// streaming session and an idle, prepared microphone engine. Called at
+    /// launch and after every dictation, however it ended. The engine part
+    /// queues behind any teardown still running, so it never overlaps one.
+    private func prepareNextDictation() {
+        backend.prewarmStream()
+        let selection = inputSelection
+        Task { [capture] in await capture.prepare(selection: selection) }
     }
 
     /// The menu's "Update available" item. Nothing here happens on its own:
@@ -508,6 +539,9 @@ final class AppState: ObservableObject {
         inputSelection = selection
         InputDeviceSelection.saved = selection
         os_log("input device selection changed: %{public}@", String(describing: selection))
+        // Rebuild the waiting engine for the new microphone (a no-op while a
+        // dictation is running; the one after it rebuilds it then).
+        Task { [capture] in await capture.prepare(selection: selection) }
     }
 
     // MARK: - Window button entry point (M1 behaviour: unchanged)
@@ -522,7 +556,10 @@ final class AppState: ObservableObject {
 
     // MARK: - Shared start/stop path
 
-    private func beginDictation(mode: DictationMode) {
+    /// `confirmed: false` is a hotkey press still inside its 150 ms
+    /// debounce: the microphone starts now, so the first word is never
+    /// clipped, but nothing is shown or heard until `confirmDictation()`.
+    private func beginDictation(mode: DictationMode, confirmed: Bool = true) {
         guard canRecord else { return }
         currentMode = mode
         rawTranscript = ""
@@ -530,6 +567,11 @@ final class AppState: ObservableObject {
         lastSttMs = nil
         lastCleanupMs = nil
         recordStart = Date()
+        isConfirmed = confirmed
+        firstAudioAt = nil
+        listeningShown = false
+        let token = UUID()
+        dictationToken = token
         preparedThisRecording = false
         speculativeCleanup?.cancel()
         speculativeCleanup = nil
@@ -539,10 +581,6 @@ final class AppState: ObservableObject {
         focusContextTask = accessibility.isTrusted
             ? Task.detached { await FocusContext.captureSnapshot(bundleID: frontApp) }
             : nil
-
-        if mode != .window {
-            pill.show(.listening(partial: ""))
-        }
 
         // Recording from this instant, BEFORE the engine is up: a key release
         // that lands during Bluetooth negotiation must be honoured as a stop
@@ -555,39 +593,54 @@ final class AppState: ObservableObject {
         }
         captureStartTask = startTask
 
-        // One task covers engine bring-up AND streaming-session bring-up, and
-        // it is assigned synchronously here, so stopRecording can always
-        // snapshot it: a stop that lands 100 ms in awaits the whole chain
-        // instead of finding a nil it can't wait on. The capture stream is
-        // unbounded-buffered, so audio arriving while startStream is still
-        // loading accumulates and is drained once feedTask starts.
+        // The streaming session comes up alongside the engine rather than
+        // after it (it is normally already built: see prewarmStream). Audio
+        // that arrives before it is ready waits in a backlog, so nothing the
+        // person said is lost to the live preview either.
+        let gate = StreamGate()
         let streamTask = Task { [backend] in
-            let stream = try await startTask.value
             try await backend.startStream { [weak self] partial in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.dictationToken == token else { return }
                     self.rawTranscript = partial.displayText
-                    if self.currentMode != .window {
+                    if self.currentMode != .window, self.listeningShown {
                         self.pill.update(.listening(partial: partial.displayText))
                     }
                     self.prepareModelIfNeeded(for: partial.displayText)
                 }
             }
-            await MainActor.run {
-                self.feedTask = Task { [backend] in
-                    var captured: [Float] = []
-                    for await chunk in stream {
-                        captured.append(contentsOf: chunk)
-                        try? await backend.feed(samples: chunk)
-                    }
-                    return captured
-                }
-            }
+            gate.open()
         }
         streamStartTask = streamTask
 
+        // Drains the capture stream from the first buffer: keeps every
+        // sample for the final pass and the guards, and forwards them to the
+        // streaming session for the live words.
+        feedTask = Task { [backend, weak self] in
+            guard let stream = try? await startTask.value else { return [] }
+            var captured: [Float] = []
+            var backlog: [[Float]] = []
+            var first = true
+            for await chunk in stream {
+                if first {
+                    first = false
+                    await MainActor.run { self?.audioArrived(token: token) }
+                }
+                captured.append(contentsOf: chunk)
+                if gate.isOpen {
+                    for pending in backlog { try? await backend.feed(samples: pending) }
+                    backlog.removeAll()
+                    try? await backend.feed(samples: chunk)
+                } else {
+                    backlog.append(chunk)
+                }
+            }
+            return captured
+        }
+
         Task {
             do {
+                _ = try await startTask.value
                 try await streamTask.value
             } catch {
                 // Only report if nobody has already moved us on (a stop that
@@ -597,11 +650,39 @@ final class AppState: ObservableObject {
                 capture.stop()
                 captureStartTask = nil
                 streamStartTask = nil
+                backend.resetStream()
+                prepareNextDictation()
                 if mode != .window {
                     pill.show(.failed(error.localizedDescription))
                     hotkeys.reset()
                 }
             }
+        }
+    }
+
+    /// The press has lasted the 150 ms debounce (or was the hands-free chord):
+    /// it is a real dictation. The pill appears as soon as audio is flowing.
+    private func confirmDictation() {
+        guard isRecording else { return }
+        isConfirmed = true
+        showListeningIfReady()
+    }
+
+    /// The first buffer of this dictation has arrived.
+    private func audioArrived(token: UUID) {
+        guard dictationToken == token, isRecording else { return }
+        firstAudioAt = Date()
+        showListeningIfReady()
+    }
+
+    /// Pill (and, later, the start sound) only once the press is confirmed
+    /// AND the microphone is delivering: never for an accidental tap, and
+    /// never a "Listening…" that is not actually listening yet.
+    private func showListeningIfReady() {
+        guard isRecording, isConfirmed, firstAudioAt != nil, !listeningShown else { return }
+        listeningShown = true
+        if currentMode != .window {
+            pill.show(.listening(partial: rawTranscript))
         }
     }
 
@@ -611,17 +692,20 @@ final class AppState: ObservableObject {
         guard isRecording, !isStopping else { return }
         isStopping = true
         phase = .idle
+        dictationToken = nil
         pill.hide()
         // Snapshot and clear the handles synchronously: a re-chord that lands
         // during teardown starts a fresh session with fresh handles, and this
         // teardown must only ever touch the old ones.
         let streamTask = streamStartTask
+        let startTask = captureStartTask
         captureStartTask = nil
         streamStartTask = nil
         focusContextTask?.cancel()
         focusContextTask = nil
         Task {
             defer { isStopping = false }
+            _ = try? await startTask?.value
             _ = try? await streamTask?.value
             capture.stop()
             let feed = feedTask
@@ -640,6 +724,7 @@ final class AppState: ObservableObject {
             backend.resetStream()
             rawTranscript = ""
             cleanedTranscript = ""
+            prepareNextDictation()
         }
     }
 
@@ -736,8 +821,11 @@ final class AppState: ObservableObject {
         // Snapshot the handles now; the watchdog or a later dictation may
         // replace the fields while this pipeline is still awaiting.
         let streamTask = streamStartTask
+        let startTask = captureStartTask
         captureStartTask = nil
         streamStartTask = nil
+        let keyDownAt = recordStart
+        let token = dictationToken
 
         if mode != .window {
             pill.update(.cleaning)
@@ -781,6 +869,8 @@ final class AppState: ObservableObject {
                 self.capture.stop()
                 self.backend.resetStream()
                 self.feedTask = nil
+                self.dictationToken = nil
+                self.prepareNextDictation()
                 self.phase = .error("Cleanup took too long; please try again")
                 self.isStopping = false
                 if mode != .window {
@@ -801,6 +891,8 @@ final class AppState: ObservableObject {
                     stopTask = nil
                     watchdogTask?.cancel()
                     watchdogTask = nil
+                    if dictationToken == token { dictationToken = nil }
+                    prepareNextDictation()
                 }
             }
             /// False once the watchdog has abandoned this stop or a newer
@@ -811,6 +903,7 @@ final class AppState: ObservableObject {
             // Let the engine and the streaming session finish coming up (or
             // fail) before tearing them down; see streamStartTask's comment.
             do {
+                if let startTask { _ = try await startTask.value }
                 if let streamTask { try await streamTask.value }
             } catch {
                 guard current() else { return }
@@ -827,12 +920,14 @@ final class AppState: ObservableObject {
             guard current() else { return }
             func totalMs() -> Int { Int(Date().timeIntervalSince(stopPressedAt) * 1000) }
             let appKind = AppKind.from(bundleID: appBundleID).rawValue
+            let startMs = DictationTiming.startMs(keyDownAt: keyDownAt, firstBufferAt: capture.firstBufferAt)
             /// What every usage row from here on knows, whatever its outcome.
             func extras(path: String? = nil, contextTerms: Int? = nil, namesFixed: Int? = nil,
                         caretFit: String? = nil) -> UsageLog.Extras {
                 UsageLog.Extras(totalMs: totalMs(), tailMs: tailMs, cleanupPath: path,
                                 app: appBundleID, appKind: appKind, contextTerms: contextTerms,
-                                namesFixed: namesFixed, caretFit: caretFit)
+                                namesFixed: namesFixed, caretFit: caretFit,
+                                startMs: startMs)
             }
             let audioSeconds = capture.capturedSeconds
             let deviceName = capture.activeDevice?.name ?? "?"

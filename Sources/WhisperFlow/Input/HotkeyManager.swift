@@ -34,8 +34,16 @@ final class HotkeyManager {
     /// instantaneous by nature.
     private let pttDebounce: TimeInterval = 0.150
 
-    /// Called exactly once when a dictation begins, regardless of which path
-    /// triggered it.
+    /// Called the instant Right Option goes down on its own, before the
+    /// 150 ms debounce: the microphone starts here so the first word is never
+    /// clipped. Nothing is shown or heard until `onStart` confirms the press;
+    /// a release inside the debounce calls `onDiscard` and the audio is
+    /// thrown away without a trace.
+    var onPress: (() -> Void)?
+    /// A press that `onPress` started turned out to be an accidental tap.
+    var onDiscard: (() -> Void)?
+    /// Called exactly once when a dictation is confirmed, regardless of which
+    /// path triggered it. Always preceded by `onPress`.
     var onStart: (() -> Void)?
     /// Called when the dictation ends and should be inserted (Option
     /// released in push-to-talk mode, or any key pressed in hands-free mode).
@@ -158,6 +166,7 @@ final class HotkeyManager {
         if cmdAlreadyDown {
             hkLog.info("hands-free start (⌘ already down)")
             state = .recordingHandsFree
+            onPress?()
             onStart?()
             setupEventTap()
             return
@@ -165,6 +174,7 @@ final class HotkeyManager {
 
         downAt = Date()
         state = .pendingPTT
+        onPress?()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.state == .pendingPTT else { return }
             hkLog.info("push-to-talk start")
@@ -204,6 +214,7 @@ final class HotkeyManager {
             debounceWorkItem?.cancel()
             debounceWorkItem = nil
             state = .idle
+            onDiscard?()
         case .recordingPTT:
             // Hold duration, to distinguish a genuine key release from any
             // other mechanism that might end up calling handleRightOptionUp

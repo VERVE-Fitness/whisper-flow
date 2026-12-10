@@ -466,13 +466,8 @@ final class UsageLogExtrasTests: XCTestCase {
     func testNewFieldsAreOmittedWhenNilAndWrittenWhenSet() throws {
         let encoder = JSONEncoder()
         func entry(_ extras: UsageLog.Extras) -> UsageLog.Entry {
-            UsageLog.Entry(ts: "t", mode: "hotkey", audio_seconds: 1, raw_chars: 1, cleaned_chars: 1,
-                           stt_ms: 1, cleanup_ms: 1, cleanup_backend: "rules", raw_text: "", cleaned_text: "",
-                           input_device: nil, stt_confidence: nil, rms: nil, outcome: "inserted",
-                           stt_finish_ms: nil, batch_ms: nil, insert_ms: nil,
-                           total_ms: extras.totalMs, tail_ms: extras.tailMs, cleanup_path: extras.cleanupPath,
-                           app: extras.app, app_kind: extras.appKind, context_terms: extras.contextTerms,
-                           names_fixed: extras.namesFixed, caret_fit: extras.caretFit)
+            UsageLog.makeEntry(mode: "hotkey", audioSeconds: 1, rawChars: 1, cleanedChars: 1,
+                               sttMs: 1, cleanupMs: 1, cleanupBackend: "rules", extras: extras)
         }
         let empty = String(data: try encoder.encode(entry(UsageLog.Extras())), encoding: .utf8)!
         XCTAssertFalse(empty.contains("total_ms"))
